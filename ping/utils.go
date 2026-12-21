@@ -3,19 +3,14 @@ package ping
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// FormatIP - trim spaces and format IP.
-//
-// IP - the provided IP
-//
-// string - return "" if the input is neither valid IPv4 nor valid IPv6
-//          return IPv4 in format like "192.168.9.1"
-//          return IPv6 in format like "[2002:ac1f:91c5:1::bd59]"
+// FormatIP trims spaces and brackets IPv6 addresses for use in a URL.
 func FormatIP(IP string) (string, error) {
 
 	host := strings.Trim(IP, "[ ]")
@@ -30,19 +25,31 @@ func FormatIP(IP string) (string, error) {
 	return "", fmt.Errorf("error IP format")
 }
 
-// ParseDuration parse the t as time.Duration, it will parse t as mills when missing unit.
+// ParseDuration treats a bare integer as milliseconds.
 func ParseDuration(t string) (time.Duration, error) {
-	if timeout, err := strconv.ParseInt(t, 10, 64); err == nil {
-		return time.Duration(timeout) * time.Millisecond, nil
+	if _, err := strconv.ParseInt(t, 10, 64); err == nil {
+		t += "ms"
 	}
 	return time.ParseDuration(t)
 }
 
-// ParseAddress will try to parse addr as url.URL.
+// ParseAddress defaults to TCP. A bare IPv6 literal always denotes the entire host.
 func ParseAddress(addr string) (*url.URL, error) {
-	if strings.Contains(addr, "://") {
-		// it maybe with scheme, try url.Parse
-		return url.Parse(addr)
+	if ip, err := netip.ParseAddr(addr); err == nil && ip.Is6() {
+		return &url.URL{Scheme: "tcp", Host: "[" + addr + "]"}, nil
 	}
-	return url.Parse("tcp://" + addr)
+	if !strings.Contains(addr, "://") {
+		addr = "tcp://" + addr
+	}
+	u, err := url.Parse(addr)
+	if err != nil {
+		return nil, err
+	}
+	if u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return nil, fmt.Errorf("missing host or port")
+	}
+	if strings.Count(u.Host, ":") > 1 && !strings.HasPrefix(u.Host, "[") {
+		return nil, fmt.Errorf("enclose IPv6 addresses in brackets in URLs")
+	}
+	return u, nil
 }

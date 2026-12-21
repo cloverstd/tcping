@@ -7,13 +7,12 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"math"
 	"net"
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -63,7 +62,7 @@ func NewProtocol(protocol string) (Protocol, error) {
 	case HTTPS.String():
 		return HTTPS, nil
 	}
-	return 0, fmt.Errorf("protocol %s not support", protocol)
+	return 0, fmt.Errorf("unsupported protocol %q (expected tcp, http or https)", protocol)
 }
 
 type Option struct {
@@ -71,6 +70,16 @@ type Option struct {
 	Resolver *net.Resolver
 	Proxy    *url.URL
 	UA       string
+	Network  string // tcp4 or tcp6 to restrict the address family
+}
+
+// DialContext applies the same resolver and IP family to TCP and HTTP probes.
+func (op *Option) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if op.Network != "" {
+		network = op.Network
+	}
+	d := net.Dialer{Resolver: op.Resolver, Timeout: op.Timeout}
+	return d.DialContext(ctx, network, addr)
 }
 
 // Target is a ping
@@ -87,7 +96,7 @@ type Target struct {
 }
 
 func (target Target) String() string {
-	return fmt.Sprintf("%s://%s:%d", target.Protocol, target.Host, target.Port)
+	return fmt.Sprintf("%s://%s", target.Protocol, net.JoinHostPort(target.Host, strconv.Itoa(target.Port)))
 }
 
 type Stats struct {
@@ -123,8 +132,11 @@ type Ping interface {
 }
 
 func NewPinger(out io.Writer, url *url.URL, ping Ping, interval time.Duration, counter int) *Pinger {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Pinger{
-		stopC:    make(chan struct{}),
+		ctx:      ctx,
+		cancel:   cancel,
+		done:     make(chan struct{}),
 		counter:  counter,
 		interval: interval,
 		out:      out,
@@ -136,8 +148,12 @@ func NewPinger(out io.Writer, url *url.URL, ping Ping, interval time.Duration, c
 type Pinger struct {
 	ping Ping
 
-	stopOnce sync.Once
-	stopC    chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	Quiet bool
+	Color bool
 
 	out io.Writer
 
@@ -154,46 +170,42 @@ type Pinger struct {
 }
 
 func (p *Pinger) Stop() {
-	p.stopOnce.Do(func() {
-		close(p.stopC)
-	})
+	p.cancel()
 }
 
+// Done closes after the loop has finished updating the statistics.
 func (p *Pinger) Done() <-chan struct{} {
-	return p.stopC
+	return p.done
 }
 
 func (p *Pinger) Ping() {
+	defer close(p.done)
 	defer p.Stop()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	go func() {
-		<-p.Done()
-		cancel()
-	}()
 
 	interval := DefaultInterval
 	if p.interval > 0 {
 		interval = p.interval
 	}
-	timer := time.NewTimer(1)
+	timer := time.NewTimer(0)
 	defer timer.Stop()
 
-	stop := false
-	p.minDuration = time.Duration(math.MaxInt64)
-	for !stop {
+	for {
 		select {
 		case <-timer.C:
-			stats := p.ping.Ping(ctx)
+			if p.ctx.Err() != nil {
+				return
+			}
+			stats := p.ping.Ping(p.ctx)
+			if errors.Is(stats.Error, context.Canceled) {
+				return
+			}
 			p.logStats(stats)
-			if p.total++; p.counter > 0 && p.total > p.counter-1 {
-				stop = true
+			if p.counter > 0 && p.total >= p.counter {
+				return
 			}
 			timer.Reset(interval)
-		case <-p.Done():
-			stop = true
+		case <-p.ctx.Done():
+			return
 		}
 	}
 }
@@ -205,9 +217,14 @@ Ping statistics %s
 	%d probes sent.
 	%d successful, %d failed.
 Approximate trip times:
-	Minimum = %s, Maximum = %s, Average = %s`
+	Minimum = %s, Maximum = %s, Average = %s
+`
 
-	_, _ = fmt.Fprintf(p.out, tpl, p.url.String(), p.total, p.total-p.failedTotal, p.failedTotal, p.minDuration, p.maxDuration, p.totalDuration/time.Duration(p.total))
+	var avg time.Duration
+	if p.total > 0 {
+		avg = p.totalDuration / time.Duration(p.total)
+	}
+	_, _ = fmt.Fprintf(p.out, tpl, p.url.Redacted(), p.total, p.total-p.failedTotal, p.failedTotal, p.minDuration, p.maxDuration, avg)
 }
 
 func (p *Pinger) formatError(err error) string {
@@ -236,30 +253,31 @@ func (p *Pinger) formatError(err error) string {
 }
 
 func (p *Pinger) logStats(stats *Stats) {
-	if stats.Duration < p.minDuration {
+	if p.total == 0 || stats.Duration < p.minDuration {
 		p.minDuration = stats.Duration
 	}
 	if stats.Duration > p.maxDuration {
 		p.maxDuration = stats.Duration
 	}
 	p.totalDuration += stats.Duration
-	if stats.Error != nil {
+	p.total++
+	if stats.Error != nil || !stats.Connected {
 		p.failedTotal++
-		if errors.Is(stats.Error, context.Canceled) {
-			// ignore cancel
-			return
-		}
+	}
+	if p.Quiet {
+		return
 	}
 	status := "Failed"
-	if stats.Connected {
+	if stats.Connected && stats.Error == nil {
 		status = "connected"
+	} else if p.Color {
+		status = "\033[31mFailed\033[0m"
 	}
 
 	if stats.Error != nil {
-		_, _ = fmt.Fprintf(p.out, "Ping %s(%s) %s(%s) - time=%s dns=%s", p.url.String(), stats.Address, status, p.formatError(stats.Error), stats.Duration, stats.DNSDuration)
-	} else {
-		_, _ = fmt.Fprintf(p.out, "Ping %s(%s) %s - time=%s dns=%s", p.url.String(), stats.Address, status, stats.Duration, stats.DNSDuration)
+		status += "(" + p.formatError(stats.Error) + ")"
 	}
+	_, _ = fmt.Fprintf(p.out, "Ping %s(%s) %s - time=%s dns=%s", p.url.Redacted(), stats.Address, status, stats.Duration, stats.DNSDuration)
 	if len(stats.Meta) > 0 {
 		_, _ = fmt.Fprintf(p.out, " %s", stats.FormatMeta())
 	}

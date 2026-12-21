@@ -5,94 +5,91 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"github.com/cloverstd/tcping/ping"
 	"net"
 	"net/http/httptrace"
+	"strconv"
 	"time"
+
+	"github.com/cloverstd/tcping/ping"
 )
 
 var _ ping.Ping = (*Ping)(nil)
 
 func New(host string, port int, op *ping.Option, tls bool) *Ping {
 	return &Ping{
-		tls:    tls,
-		host:   host,
-		port:   port,
-		option: op,
-		dialer: &net.Dialer{
-			Resolver: op.Resolver,
-		},
+		tls:     tls,
+		host:    host,
+		address: net.JoinHostPort(host, strconv.Itoa(port)),
+		option:  op,
 	}
 }
 
 type Ping struct {
-	option *ping.Option
-	host   string
-	port   int
-	dialer *net.Dialer
-	tls    bool
+	option  *ping.Option
+	host    string
+	address string
+	tls     bool
 }
 
 func (p *Ping) Ping(ctx context.Context) *ping.Stats {
-	timeout := ping.DefaultTimeout
-	if p.option.Timeout > 0 {
-		timeout = p.option.Timeout
+	timeout := p.option.Timeout
+	if timeout <= 0 {
+		timeout = ping.DefaultTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	var stats ping.Stats
 	var dnsStart time.Time
-	// trace dns query
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		DNSStart: func(info httptrace.DNSStartInfo) {
+		DNSStart: func(httptrace.DNSStartInfo) {
 			dnsStart = time.Now()
 		},
-		DNSDone: func(info httptrace.DNSDoneInfo) {
+		DNSDone: func(httptrace.DNSDoneInfo) {
 			stats.DNSDuration = time.Since(dnsStart)
 		},
 	})
 
 	start := time.Now()
-	var (
-		conn    net.Conn
-		err     error
-		tlsConn *tls.Conn
-		tlsErr  error
-	)
-	if p.tls {
-		tlsConn, err = tls.DialWithDialer(p.dialer, "tcp", fmt.Sprintf("%s:%d", p.host, p.port), &tls.Config{
-			InsecureSkipVerify: true,
-		})
-		if err == nil {
-			conn = tlsConn.NetConn()
-		} else {
-			tlsErr = err
-			conn, err = p.dialer.DialContext(ctx, "tcp", fmt.Sprintf("%s:%d", p.host, p.port))
-		}
-	} else {
-		conn, err = p.dialer.DialContext(ctx, "tcp", fmt.Sprintf("%s:%d", p.host, p.port))
-	}
+	conn, err := p.option.DialContext(ctx, "tcp", p.address)
 	stats.Duration = time.Since(start)
 	if err != nil {
 		stats.Error = err
 		if oe, ok := err.(*net.OpError); ok && oe.Addr != nil {
 			stats.Address = oe.Addr.String()
 		}
-	} else {
-		stats.Connected = true
-		stats.Address = conn.RemoteAddr().String()
-		if tlsConn != nil && len(tlsConn.ConnectionState().PeerCertificates) > 0 {
-			state := tlsConn.ConnectionState()
-			stats.Extra = Meta{
-				dnsNames:   state.PeerCertificates[0].DNSNames,
-				serverName: state.ServerName,
-				version:    int(state.Version - tls.VersionTLS10),
-				notBefore:  state.PeerCertificates[0].NotBefore,
-				notAfter:   state.PeerCertificates[0].NotAfter,
-			}
-		} else if p.tls {
-			stats.Extra = bytes.NewBufferString(fmt.Sprintf("TLS handshake failed, %s", tlsErr))
+		return &stats
+	}
+	defer conn.Close()
+	stats.Connected = true
+	stats.Address = conn.RemoteAddr().String()
+	if !p.tls {
+		return &stats
+	}
+
+	// Inspect the certificate on the same connection. This is diagnostic
+	// metadata only, including for expired and self-signed certificates.
+	client := tls.Client(conn, &tls.Config{ServerName: p.host, InsecureSkipVerify: true})
+	err = client.HandshakeContext(ctx)
+	stats.Duration = time.Since(start)
+	if err != nil {
+		if ctx.Err() != nil {
+			stats.Connected = false
+			stats.Error = ctx.Err()
+		} else {
+			stats.Extra = bytes.NewBufferString(fmt.Sprintf("TLS handshake failed, %s", err))
+		}
+		return &stats
+	}
+	state := client.ConnectionState()
+	if len(state.PeerCertificates) > 0 {
+		cert := state.PeerCertificates[0]
+		stats.Extra = Meta{
+			dnsNames:   cert.DNSNames,
+			serverName: state.ServerName,
+			version:    int(state.Version - tls.VersionTLS10),
+			notBefore:  cert.NotBefore,
+			notAfter:   cert.NotAfter,
 		}
 	}
 	return &stats

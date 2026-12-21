@@ -4,9 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	pkgurl "net/url"
 	"strconv"
 	"time"
 
@@ -25,6 +23,10 @@ func New(method string, url string, op *ping.Option, trace bool) (*Ping, error) 
 	if method == "" {
 		method = http.MethodGet
 	}
+	proxy := http.ProxyFromEnvironment
+	if op.Proxy != nil {
+		proxy = http.ProxyURL(op.Proxy)
+	}
 
 	return &Ping{
 		url:    url,
@@ -37,15 +39,8 @@ func New(method string, url string, op *ping.Option, trace bool) (*Ping, error) 
 				return http.ErrUseLastResponse
 			},
 			Transport: &http.Transport{
-				Proxy: func(r *http.Request) (*pkgurl.URL, error) {
-					if op.Proxy != nil {
-						return op.Proxy, nil
-					}
-					return http.ProxyFromEnvironment(r)
-				},
-				DialContext: (&net.Dialer{
-					Resolver: op.Resolver,
-				}).DialContext,
+				Proxy:             proxy,
+				DialContext:       op.DialContext,
 				DisableKeepAlives: true,
 				ForceAttemptHTTP2: false,
 			},
@@ -73,11 +68,13 @@ func (p *Ping) Ping(ctx context.Context) *ping.Stats {
 	stats := ping.Stats{
 		Meta: map[string]fmt.Stringer{},
 	}
-	trace := Trace{}
-	if p.trace {
-		stats.Extra = &trace
-	}
+	var trace Trace
+	var bodyDuration time.Duration
 	start := time.Now()
+	defer func() {
+		stats.Duration = time.Since(start)
+		trace.finish(&stats, bodyDuration, p.trace)
+	}()
 	req, err := http.NewRequestWithContext(trace.WithTrace(ctx), p.method, p.url, nil)
 	if err != nil {
 		stats.Error = err
@@ -85,27 +82,21 @@ func (p *Ping) Ping(ctx context.Context) *ping.Stats {
 	}
 	req.Header.Set("user-agent", p.option.UA)
 	resp, err := p.client.Do(req)
-	stats.DNSDuration = trace.DNSDuration
-	stats.Address = trace.address
-
 	if err != nil {
 		stats.Error = err
-		stats.Duration = time.Since(start)
-	} else {
-		stats.Meta["status"] = Int(resp.StatusCode)
-		stats.Connected = true
-		bodyStart := time.Now()
-		defer resp.Body.Close()
-		n, err := io.Copy(io.Discard, resp.Body)
-		trace.BodyDuration = time.Since(bodyStart)
-		if n > 0 {
-			stats.Meta["bytes"] = Int(n)
-		}
-		stats.Duration = time.Since(start)
-		if err != nil {
-			stats.Connected = false
-			stats.Error = fmt.Errorf("read body failed, %w", err)
-		}
+		return &stats
+	}
+	defer resp.Body.Close()
+	stats.Meta["status"] = Int(resp.StatusCode)
+	bodyStart := time.Now()
+	n, err := io.Copy(io.Discard, resp.Body)
+	bodyDuration = time.Since(bodyStart)
+	if n > 0 {
+		stats.Meta["bytes"] = Int(n)
+	}
+	stats.Connected = err == nil
+	if err != nil {
+		stats.Error = fmt.Errorf("read body failed, %w", err)
 	}
 	return &stats
 }

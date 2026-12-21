@@ -6,84 +6,117 @@ import (
 	"fmt"
 	"net"
 	"net/http/httptrace"
-	"strings"
+	"sync"
 	"time"
+
+	"github.com/cloverstd/tcping/ping"
 )
 
-var _ fmt.Stringer = (*Trace)(nil)
-
+// Trace collects timings for one request. Transport callbacks can overlap
+// (dual-stack dialing) or run after Do returns (cancellation).
 type Trace struct {
-	DNSDuration time.Duration `json:"dns_duration"`
+	mu sync.Mutex
 
-	connectStart    time.Time
-	ConnectDuration time.Duration `json:"connect_duration"`
-
-	tlsStart    time.Time
-	tls         bool
-	TLSDuration time.Duration `json:"tls_duration"`
-
+	DNSDuration          time.Duration `json:"dns_duration"`
+	ConnectDuration      time.Duration `json:"connect_duration"`
+	TLSDuration          time.Duration `json:"tls_duration"`
 	WroteRequestDuration time.Duration `json:"wrote_request_duration"`
-
 	WaitResponseDuration time.Duration `json:"wait_response_duration"`
+	BodyDuration         time.Duration `json:"body_duration"`
 
-	BodyDuration time.Duration `json:"body_duration"`
-
-	tlsState tls.ConnectionState
-
+	tls     bool
 	address string
 }
 
 func (t *Trace) String() string {
-	builder := strings.Builder{}
-
-	builder.WriteString(fmt.Sprintf("connect=%s", t.ConnectDuration))
-
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var tlsTime string
 	if t.tls {
-		builder.WriteString(" ")
-		builder.WriteString(fmt.Sprintf("tls=%s", t.TLSDuration))
+		tlsTime = fmt.Sprintf(" tls=%s", t.TLSDuration)
 	}
+	return fmt.Sprintf("connect=%s%s request=%s wait_response=%s response_body=%s",
+		t.ConnectDuration, tlsTime, t.WroteRequestDuration, t.WaitResponseDuration, t.BodyDuration)
+}
 
-	builder.WriteString(" ")
-	builder.WriteString(fmt.Sprintf("request=%s", t.WroteRequestDuration))
-
-	builder.WriteString(" ")
-	builder.WriteString(fmt.Sprintf("wait_response=%s", t.WaitResponseDuration))
-
-	builder.WriteString(" ")
-	builder.WriteString(fmt.Sprintf("response_body=%s", t.WaitResponseDuration))
-
-	return builder.String()
+func (t *Trace) finish(stats *ping.Stats, body time.Duration, meta bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	stats.DNSDuration = t.DNSDuration
+	stats.Address = t.address
+	if meta {
+		// Snapshot the values so late callbacks cannot change the result.
+		stats.Extra = &Trace{
+			tls:                  t.tls,
+			DNSDuration:          t.DNSDuration,
+			ConnectDuration:      t.ConnectDuration,
+			TLSDuration:          t.TLSDuration,
+			WroteRequestDuration: t.WroteRequestDuration,
+			WaitResponseDuration: t.WaitResponseDuration,
+			BodyDuration:         body,
+		}
+	}
 }
 
 func (t *Trace) WithTrace(ctx context.Context) context.Context {
-	start := time.Now()
+	var dns, connect, handshake, request, wrote time.Time
+	var connected bool
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		DNSStart: func(info httptrace.DNSStartInfo) {
-			start = time.Now()
+		DNSStart: func(httptrace.DNSStartInfo) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			dns = time.Now()
 		},
-		DNSDone: func(info httptrace.DNSDoneInfo) {
-			t.DNSDuration = time.Since(start)
+		DNSDone: func(httptrace.DNSDoneInfo) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.DNSDuration = time.Since(dns)
 		},
 		ConnectStart: func(network, addr string) {
-			t.connectStart = time.Now()
-			t.address, _, _ = net.SplitHostPort(addr)
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			if connect.IsZero() {
+				connect = time.Now()
+			}
 		},
 		ConnectDone: func(network, addr string, err error) {
-			t.ConnectDuration = time.Since(t.connectStart)
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			if !connected {
+				t.ConnectDuration = time.Since(connect)
+				t.address, _, _ = net.SplitHostPort(addr)
+				connected = err == nil
+			}
 		},
 		TLSHandshakeStart: func() {
-			t.tlsStart = time.Now()
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			handshake = time.Now()
 			t.tls = true
 		},
-		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
-			t.TLSDuration = time.Since(t.tlsStart)
-			t.tlsState = state
+		TLSHandshakeDone: func(tls.ConnectionState, error) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.TLSDuration += time.Since(handshake)
 		},
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			t.WroteRequestDuration = time.Since(start) - t.TLSDuration - t.ConnectDuration - t.DNSDuration
+		GotConn: func(info httptrace.GotConnInfo) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.address, _, _ = net.SplitHostPort(info.Conn.RemoteAddr().String())
+			request = time.Now()
+		},
+		WroteRequest: func(httptrace.WroteRequestInfo) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			wrote = time.Now()
+			t.WroteRequestDuration = wrote.Sub(request)
 		},
 		GotFirstResponseByte: func() {
-			t.WaitResponseDuration = time.Since(start) - t.WaitResponseDuration - t.TLSDuration - t.ConnectDuration - t.DNSDuration
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			if !wrote.IsZero() {
+				t.WaitResponseDuration = time.Since(wrote)
+			}
 		},
 	})
 }
