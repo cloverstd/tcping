@@ -1,43 +1,49 @@
-NAME=tcping
-BASE_BUILDDIR=build
-BUILDNAME=$(GOOS)-$(GOARCH)$(GOARM)
-BUILDDIR=$(BASE_BUILDDIR)/$(BUILDNAME)
-VERSION?=dev
+NAME := tcping
+BASE_BUILDDIR := build
+BUILDNAME := $(GOOS)-$(GOARCH)$(if $(filter arm,$(GOARCH)),$(GOARM))
+BUILDDIR := $(BASE_BUILDDIR)/$(BUILDNAME)
+VERSION ?= dev
+GIT_COMMIT ?= $(shell git rev-parse --short=10 HEAD 2>/dev/null || echo unknown)
+LDFLAGS := -X main.version=$(VERSION) -X main.gitCommit=$(GIT_COMMIT)
 
 ifeq ($(GOOS),windows)
-  ext=.exe
-  archiveCmd=zip -9 -r $(NAME)-$(BUILDNAME)-$(VERSION).zip $(BUILDNAME)
+  ext := .exe
+  archiveCmd := zip -9 -r $(NAME)-$(BUILDNAME)-$(VERSION).zip $(BUILDNAME)
 else
-  ext=
-  archiveCmd=tar czpvf $(NAME)-$(BUILDNAME)-$(VERSION).tar.gz $(BUILDNAME)
+  archiveCmd := tar czf $(NAME)-$(BUILDNAME)-$(VERSION).tar.gz $(BUILDNAME)
 endif
 
-.PHONY: default
-default: build
+.PHONY: default build release test integration race check clean check-env-release
+default: test build
 
-build: clean test
-	go build -mod=vendor
+build:
+	go build -ldflags "$(LDFLAGS)" .
+
+test:
+	go test -count=1 -cover ./...
+
+integration:
+	go test -count=1 -tags=integration -timeout=2m ./integration
+
+race:
+	go test -count=1 -race -coverpkg=./... -coverprofile=coverage.out ./...
+
+check:
+	@files="$$(gofmt -l *.go ping integration)"; \
+	if [ -n "$$files" ]; then echo "Run gofmt on:"; echo "$$files"; exit 1; fi
+	go vet -tags=integration ./...
+	go mod verify
 
 release: check-env-release
 	mkdir -p $(BUILDDIR)
-	cp LICENSE $(BUILDDIR)/
-	cp README.md $(BUILDDIR)/
-	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -mod=vendor -ldflags "-s -w -X main.Version=$(VERSION)" -o $(BUILDDIR)/$(NAME)$(ext)
-	cd $(BASE_BUILDDIR) ; $(archiveCmd)
-
-test:
-	go test -race -v -bench=. ./...
+	cp LICENSE README.md README.zh-CN.md $(BUILDDIR)/
+	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -trimpath -ldflags "-s -w $(LDFLAGS)" -o $(BUILDDIR)/$(NAME)$(ext) .
+	cd $(BASE_BUILDDIR) && $(archiveCmd)
 
 clean:
 	go clean
 	rm -rf $(BASE_BUILDDIR)
 
 check-env-release:
-	@ if [ "$(GOOS)" = "" ]; then \
-		echo "Environment variable GOOS not set"; \
-		exit 1; \
-	fi
-	@ if [ "$(GOARCH)" = "" ]; then \
-		echo "Environment variable GOOS not set"; \
-		exit 1; \
-	fi
+	@test -n "$(GOOS)" || (echo "Environment variable GOOS not set"; exit 1)
+	@test -n "$(GOARCH)" || (echo "Environment variable GOARCH not set"; exit 1)

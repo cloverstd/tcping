@@ -1,82 +1,118 @@
 name: Build
 
-"on":
-  "push":
-    "tags":
-      - "v*"
-    "branches":
-      - "*"
-  "pull_request":
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    env:
-      GO111MODULE: "on"
+  test:
+    name: Test / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@master
-
-      - uses: actions/setup-go@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: 1.18
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check formatting, vet and dependencies
+        if: runner.os == 'Linux'
+        run: |
+          make check
+          go mod tidy -diff
+      - name: Unit tests with race detection
+        if: runner.os == 'Linux'
+        run: |
+          make race
+          go tool cover -func=coverage.out | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Unit tests
+        if: runner.os != 'Linux'
+        run: go test -count=1 -cover ./...
+      - name: CLI integration tests
+        run: go test -count=1 -tags=integration -timeout=2m ./integration
 
-      - name: Prepare environment and test
-        run: |-
-          RELEASE_VERSION="${GITHUB_REF##*/}"
-          if [[ "${RELEASE_VERSION}" != v* ]]; then RELEASE_VERSION='dev'; fi
-          echo "RELEASE_VERSION=\"${RELEASE_VERSION}@${GITHUB_SHA:0:10}\"" | tee -a $GITHUB_ENV
-          go mod vendor
-          go test ./... -v
-
-      # Win
-      - run: GOOS=windows GOARCH=386 VERSION=${RELEASE_VERSION} make release
-      - run: GOOS=windows GOARCH=amd64 VERSION=${RELEASE_VERSION} make release
-      - run: GOOS=windows GOARCH=arm64 VERSION=${RELEASE_VERSION} make release
-
-      # MacOS
-      - run: GOOS=darwin GOARCH=amd64 VERSION=${RELEASE_VERSION} make release
-      - run: GOOS=darwin GOARCH=arm64 VERSION=${RELEASE_VERSION} make release
-
-      # Linux X86/AMD64
-      - run: GOOS=linux GOARCH=386 VERSION=${RELEASE_VERSION} make release
-      - run: GOOS=linux GOARCH=amd64 VERSION=${RELEASE_VERSION} make release
-
-      # Linux ARM
-      - run: GOOS=linux GOARCH=arm GOARM=6 VERSION=${RELEASE_VERSION} make release
-      - run: GOOS=linux GOARCH=arm64 VERSION=${RELEASE_VERSION} make release
-
-      # Linux MIPS/MIPSLE
-      - run: GOOS=linux GOARCH=mips GOMIPS=softfloat VERSION=${RELEASE_VERSION} make release
-      - run: GOOS=linux GOARCH=mipsle GOMIPS=softfloat VERSION=${RELEASE_VERSION} make release
-
-      # FreeBSD X86
-      - run: GOOS=freebsd GOARCH=386 VERSION=${RELEASE_VERSION} make release
-      - run: GOOS=freebsd GOARCH=amd64 VERSION=${RELEASE_VERSION} make release
-
-      # FreeBSD ARM/ARM64
-      - run: GOOS=freebsd GOARCH=arm GOARM=6 VERSION=${RELEASE_VERSION} make release
-      - run: GOOS=freebsd GOARCH=arm64 VERSION=${RELEASE_VERSION} make release
-
-      - run: ls -l build/tcping-*
-
-      - name: Create release
-        if: startsWith(github.ref, 'refs/tags/v')
-        id: create_release
-        uses: actions/create-release@v1
+  package:
+    name: Package / ${{ matrix.os }}
+    needs: test
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            archs: '386 amd64 arm64'
+          - os: darwin
+            archs: 'amd64 arm64'
+          - os: linux
+            archs: '386 amd64 arm arm64 mips mipsle'
+          - os: freebsd
+            archs: '386 amd64 arm arm64'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Cross-compile archives
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_OS: ${{ matrix.os }}
+          ARCHS: ${{ matrix.archs }}
+        run: |
+          version="dev-${GITHUB_SHA:0:10}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9][0-9A-Za-z.+_-]*$ ]] || exit 1
+            version="$GITHUB_REF_NAME"
+          fi
+          for arch in $ARCHS; do
+            GOOS="$TARGET_OS" GOARCH="$arch" GOARM=6 GOMIPS=softfloat VERSION="$version" make release
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag_name: ${{ github.ref }}
-          release_name: Release ${{ github.ref }}
-          draft: false
-          prerelease: false
+          name: tcping-${{ matrix.os }}
+          path: build/tcping-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
-      - name: Upload
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: xresloader/upload-to-github-release@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  release:
+    needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          file: "build/tcping-*.tar.gz;build/tcping-*.zip"
-          tags: true
-          draft: false
+          pattern: tcping-*
+          merge-multiple: true
+          path: dist
+      - name: Publish archives and SHA-256 checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        working-directory: dist
+        run: |
+          sha256sum tcping-*.tar.gz tcping-*.zip > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "$GITHUB_REF_NAME" tcping-*.tar.gz tcping-*.zip SHA256SUMS
