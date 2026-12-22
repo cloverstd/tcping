@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -119,5 +120,56 @@ func TestTraceBodyDuration(t *testing.T) {
 func TestInvalidHTTPMethod(t *testing.T) {
 	if _, err := New("bad method", "http://localhost", &ping.Option{}, false); err == nil {
 		t.Fatal("invalid method was accepted")
+	}
+}
+
+// A request timeout must also stop a handshake that never receives a reply.
+func TestStalledHandshakeClosesSocket(t *testing.T) {
+	for _, mode := range []string{"https", "socks5"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			addr := ln.Addr().String()
+			op := &ping.Option{Timeout: time.Second}
+			target := "https://" + addr
+			if mode == "socks5" {
+				op.Proxy = &url.URL{Scheme: "socks5", Host: addr}
+				target = "http://example.invalid"
+			}
+			probe, err := New("GET", target, op, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := make(chan *ping.Stats, 1)
+			go func() { result <- probe.Ping(t.Context()) }()
+
+			if err := ln.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			conn, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			select {
+			case stats := <-result:
+				if !errors.Is(stats.Error, context.DeadlineExceeded) {
+					t.Fatalf("expected request timeout, got %v", stats.Error)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("probe did not return after its timeout")
+			}
+			if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			n, err := io.Copy(io.Discard, conn)
+			if n == 0 || err != nil {
+				t.Fatalf("expected a handshake followed by EOF, read %d bytes, err %v", n, err)
+			}
+		})
 	}
 }

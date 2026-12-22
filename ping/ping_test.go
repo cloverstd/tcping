@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
@@ -135,5 +136,19 @@ func TestProbeErrors(t *testing.T) {
 		if !strings.Contains(buf.String(), "Failed("+tc.want+")") {
 			t.Errorf("%v formatted as %q", tc.err, buf.String())
 		}
+	}
+}
+
+func TestPingerRunsOnce(t *testing.T) {
+	u, _ := url.Parse("tcp://localhost:80")
+	calls := 0
+	p := ping.NewPinger(io.Discard, u, probeFunc(func(context.Context) *ping.Stats {
+		calls++
+		return &ping.Stats{Connected: true}
+	}), time.Millisecond, 1)
+	p.Ping()
+	p.Ping()
+	if calls != 1 {
+		t.Fatalf("expected one probe, got %d", calls)
 	}
 }

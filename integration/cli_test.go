@@ -46,6 +46,11 @@ func TestCLI(t *testing.T) {
 		if got := run(t, 0, "-v"); got != "version: test\ngit: abc123\n" {
 			t.Fatal(got)
 		}
+		if got := run(t, 1, "--check"); !strings.Contains(got, "target") {
+			t.Fatal(got)
+		}
+		run(t, 0)
+		run(t, 0, "--help")
 		if got := run(t, 1, "localhost", "70000"); !strings.Contains(got, "invalid port") {
 			t.Fatal(got)
 		}
