@@ -72,6 +72,9 @@ func (o *options) run(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 	if len(args) == 0 {
+		if o.check {
+			return fmt.Errorf("--check requires a target")
+		}
 		return cmd.Help()
 	}
 	if len(args) > 2 {

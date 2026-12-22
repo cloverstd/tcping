@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -148,9 +149,10 @@ func NewPinger(out io.Writer, url *url.URL, ping Ping, interval time.Duration, c
 type Pinger struct {
 	ping Ping
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
+	ctx     context.Context
+	cancel  context.CancelFunc
+	done    chan struct{}
+	runOnce sync.Once
 
 	Quiet bool
 	Color bool
@@ -178,7 +180,12 @@ func (p *Pinger) Done() <-chan struct{} {
 	return p.done
 }
 
+// Ping runs the probe loop once. Repeated calls wait for that run to finish.
 func (p *Pinger) Ping() {
+	p.runOnce.Do(p.run)
+}
+
+func (p *Pinger) run() {
 	defer close(p.done)
 	defer p.Stop()
 

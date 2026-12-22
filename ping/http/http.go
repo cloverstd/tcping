@@ -83,6 +83,9 @@ func (p *Ping) Ping(ctx context.Context) *ping.Stats {
 	req.Header.Set("user-agent", p.option.UA)
 	resp, err := p.client.Do(req)
 	if err != nil {
+		// Transport can keep a dial alive after request cancellation.
+		// Cancel abandoned TLS and proxy handshakes between probes.
+		p.client.CloseIdleConnections()
 		stats.Error = err
 		return &stats
 	}
