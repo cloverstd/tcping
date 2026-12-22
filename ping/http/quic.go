@@ -70,6 +70,7 @@ func (p *Ping) quicClient(req *http.Request, trace *Trace) (*http.Client, func()
 			conn, err := quic.Dial(req.Context(), socket, remote, tlsCfg, cfg)
 			trace.mu.Lock()
 			trace.address = ip.String()
+			trace.observed.quic = true
 			trace.QUICDuration = time.Since(start)
 			trace.mu.Unlock()
 			return conn, err

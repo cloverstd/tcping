@@ -86,9 +86,9 @@ func TestVersionsAndHeaders(t *testing.T) {
 			}
 			for i := 0; i < 2; i++ {
 				stats := p.Ping(t.Context())
-				if !stats.Connected || stats.Error != nil || stats.Address != "127.0.0.1" ||
+				if elapsed, measured := stats.Phases[phase]; !measured || elapsed < 0 || !stats.Connected || stats.Error != nil || stats.Address != "127.0.0.1" ||
 					stats.Meta["protocol"] != protocol("HTTP/"+version+".0") || stats.Meta["bytes"] != Int(2) ||
-					!stats.CertExpiry.Equal(s.Certificate().NotAfter) || stats.Phases[phase] <= 0 ||
+					!stats.CertExpiry.Equal(s.Certificate().NotAfter) ||
 					!strings.Contains(stats.Extra.String(), phase+"=") {
 					t.Fatalf("unexpected stats: %+v", stats)
 				}
@@ -242,6 +242,20 @@ func TestProxyPhases(t *testing.T) {
 	for _, field := range []string{"proxy_connect", "proxy_tls", "tunnel", "tls"} {
 		if _, ok := s.Phases[field]; !ok || !strings.Contains(s.Extra.String(), field+"=") {
 			t.Fatalf("missing %s in %+v", field, s)
+		}
+	}
+}
+
+func TestZeroDurationPhases(t *testing.T) {
+	trace := Trace{observed: observedPhases{connect: true, proxyTLS: true, tunnel: true}}
+	stats := ping.Stats{Proxied: true}
+	trace.finish(&stats, 0, true)
+	if len(stats.Phases) != 3 {
+		t.Fatalf("unexpected phases %v", stats.Phases)
+	}
+	for _, key := range []string{"proxy_connect", "proxy_tls", "tunnel"} {
+		if d, ok := stats.Phases[key]; !ok || d != 0 || !strings.Contains(stats.Extra.String(), key+"=0s") {
+			t.Fatalf("zero phase %s not retained: %+v", key, stats)
 		}
 	}
 }

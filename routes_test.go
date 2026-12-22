@@ -59,6 +59,8 @@ func TestInvalidProbeOptions(t *testing.T) {
 
 func TestHealthChecks(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Ensure a measurable request even on low-resolution clocks.
+		time.Sleep(25 * time.Millisecond)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer s.Close()
@@ -68,7 +70,7 @@ func TestHealthChecks(t *testing.T) {
 	}{
 		{nil, "status"},
 		{[]string{"--expect-status", "200,204"}, ""},
-		{[]string{"--expect-status", "204", "--max-time", "1ns"}, "max_time"},
+		{[]string{"--expect-status", "204", "--max-time", "1ms"}, "max_time"},
 	} {
 		args := append([]string{"--check", "--format", "json", s.URL + "/health?secret=123"}, tc.args...)
 		out, err := execute(args...)

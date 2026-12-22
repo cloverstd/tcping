@@ -202,6 +202,7 @@ func (p *Ping) Ping(ctx context.Context) *ping.Stats {
 	bodyStart := time.Now()
 	n, err := io.Copy(io.Discard, resp.Body)
 	bodyDuration = time.Since(bodyStart)
+	trace.observed.body = true
 	if n > 0 {
 		stats.Meta["bytes"] = Int(n)
 	}
