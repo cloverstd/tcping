@@ -41,6 +41,7 @@ func newCommand() *cobra.Command {
 		SilenceUsage: true,
 		Example: `  tcping example.com 443
   tcping -6 -c 2 '[::1]:8080'
+  tcping --check example.com 443 -x socks5://127.0.0.1:1080
   tcping --meta https://example.com/
   tcping -q -c 10 -I 250ms localhost 8080`,
 		RunE: o.run,
@@ -61,7 +62,7 @@ func newCommand() *cobra.Command {
 	f.BoolVar(&o.meta, "meta", false, "Inspect TCP peer TLS certificates or show HTTP phase timings")
 	f.StringVar(&o.method, "http-method", "GET", "HTTP request method")
 	f.StringVar(&o.userAgent, "user-agent", "tcping", "HTTP User-Agent header")
-	f.StringVarP(&o.proxy, "proxy", "x", "", "Proxy URL for HTTP(S) probes (http, https, socks5)")
+	f.StringVarP(&o.proxy, "proxy", "x", "", "Proxy URL for TCP and HTTP(S) probes (http, https, socks5)")
 	return cmd
 }
 
@@ -180,19 +181,21 @@ func (o *options) newProbe(target *url.URL, timeout time.Duration) (ping.Ping, e
 		}
 		op.Resolver = resolver
 	}
-	if target.Scheme == "tcp" {
-		if o.proxy != "" {
-			return nil, fmt.Errorf("--proxy requires an http:// or https:// target")
-		}
-		port, _ := strconv.Atoi(target.Port()) // validated by parseTarget
-		return tcp.New(target.Hostname(), port, op, o.meta), nil
-	}
 	if o.proxy != "" {
-		proxy, err := url.Parse(o.proxy)
-		if err != nil || proxy.Hostname() == "" || (proxy.Scheme != "http" && proxy.Scheme != "https" && proxy.Scheme != "socks5") {
+		proxy, err := ping.ParseAddress(o.proxy)
+		if err != nil || (proxy.Scheme != "http" && proxy.Scheme != "https" && proxy.Scheme != "socks5") {
 			return nil, fmt.Errorf("invalid proxy URL (expected http, https or socks5)")
 		}
+		if port := proxy.Port(); port != "" {
+			if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+				return nil, fmt.Errorf("invalid proxy port (expected 1-65535)")
+			}
+		}
 		op.Proxy = proxy
+	}
+	if target.Scheme == "tcp" {
+		port, _ := strconv.Atoi(target.Port()) // validated by parseTarget
+		return tcp.New(target.Hostname(), port, op, o.meta), nil
 	}
 	return http.New(o.method, target.String(), op, o.meta)
 }

@@ -51,10 +51,13 @@ func (p *Ping) Ping(ctx context.Context) *ping.Stats {
 	})
 
 	start := time.Now()
-	conn, err := p.option.DialContext(ctx, "tcp", p.address)
+	conn, err := p.dial(ctx)
 	stats.Duration = time.Since(start)
 	if err != nil {
 		stats.Error = err
+		if ctx.Err() != nil {
+			stats.Error = ctx.Err()
+		}
 		if oe, ok := err.(*net.OpError); ok && oe.Addr != nil {
 			stats.Address = oe.Addr.String()
 		}

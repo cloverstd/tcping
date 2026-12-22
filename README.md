@@ -12,7 +12,9 @@ tcping --check http://localhost:9000/health # Did this endpoint return 200?
 
 ## Install
 
-Download an archive for your OS and architecture from [Releases](https://github.com/cloverstd/tcping/releases), extract it and put `tcping` (Windows: `tcping.exe`) on your `PATH`. Older releases may lack some flags and ARM64 builds. This guide describes the source in this branch.
+Download an archive for your OS and architecture from [Releases](https://github.com/cloverstd/tcping/releases), extract it and put `tcping` (Windows: `tcping.exe`) on your `PATH`.
+
+Starting with v0.2.0, choose `tcping-linux-arm64-<version>.tar.gz` for 64-bit ARM Linux or `tcping-darwin-arm64-<version>.tar.gz` for Apple Silicon Macs. Verify your download against `SHA256SUMS` from the same release.
 
 Building from source requires [Go 1.27.5](https://go.dev/dl/) or newer. CI uses the version in [go.mod](go.mod) for tests and release builds. Run these commands in the repository root.
 
@@ -64,9 +66,13 @@ The default is four probes. Each probe has a one-second timeout, followed by a o
 tcping --http-method HEAD --user-agent my-monitor https://example.com/
 tcping -x http://127.0.0.1:3128 https://example.com/
 tcping -x socks5://127.0.0.1:1080 https://example.com/
+tcping example.com 443 -x socks5://127.0.0.1:1080
+tcping --check example.com 443 -x http://127.0.0.1:3128
 ```
 
-HTTP probes use Go's `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` handling unless you supply `-x`. When a proxy is used, the peer address, DNS timing and IP family selection can describe the connection to the proxy. Raw TCP probes connect directly and reject `-x`.
+TCP probes connect directly by default. With `-x`, the proxy resolves the target hostname. A TCP check succeeds when SOCKS5 or HTTP(S) CONNECT establishes the tunnel. The timing includes proxy negotiation. A refusal fails the probe without retrying directly. HTTPS proxy certificates are verified.
+
+HTTP(S) probes follow Go's `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` rules unless you supply `-x`. With a proxy, the peer address, DNS timing and the `-4`, `-6` and `-D` options refer to the connection to the proxy.
 
 ## Read the results
 
@@ -114,7 +120,7 @@ fi
 | `--meta` | Show TCP certificate details or HTTP timings. |
 | `--http-method` | HTTP method, default `GET`. |
 | `--user-agent` | HTTP User-Agent, default `tcping`. |
-| `-x, --proxy` | Proxy URL for HTTP(S) probes. Supports `http`, `https` and `socks5`. |
+| `-x, --proxy` | Proxy URL for TCP and HTTP(S) probes. Supports `http`, `https` and `socks5`. |
 | `-v, --version` / `-h, --help` | Show build information or help. |
 
 Durations must be positive. Use Go duration units such as `250ms` or `1.5s`. A bare integer is interpreted as milliseconds.
@@ -132,7 +138,7 @@ make check         # Formatting, go vet and module verification
 
 Without Make, run `go test ./...` and `go test -tags=integration ./integration`. For a local Apple Silicon build, use `GOOS=darwin GOARCH=arm64 make release`. Archives are written to `build/`.
 
-[Build](.github/workflows/build.yaml) tests pushes and pull requests on Linux, macOS and Windows. A manual run also produces downloadable archives. Pushing a version tag such as `v1.2.3` publishes the archives and `SHA256SUMS` after the checks pass.
+[Build](.github/workflows/build.yaml) tests pushes and pull requests on Linux, macOS and Windows. Pull requests and pushes to `master` also build and verify Linux and macOS ARM64 archives. A manual run builds all platforms. Pushing a version tag such as `v1.2.3` publishes the archives and `SHA256SUMS` after the checks pass.
 
 ## License
 

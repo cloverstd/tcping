@@ -5,6 +5,8 @@ package integration
 import (
 	"bytes"
 	"context"
+	"encoding/pem"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -28,11 +31,12 @@ func TestCLI(t *testing.T) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	run := func(t *testing.T, wantExit int, args ...string) string {
+	runWithEnv := func(t *testing.T, env []string, wantExit int, args ...string) string {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Env = append(os.Environ(), env...)
 		out, err := cmd.CombinedOutput()
 		if ctx.Err() != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != wantExit {
 			t.Fatalf("%q: %v, want exit %d\n%s", args, err, wantExit, out)
@@ -41,6 +45,10 @@ func TestCLI(t *testing.T) {
 			t.Fatalf("redirected output contains ANSI codes: %q", out)
 		}
 		return string(out)
+	}
+	run := func(t *testing.T, wantExit int, args ...string) string {
+		t.Helper()
+		return runWithEnv(t, nil, wantExit, args...)
 	}
 	t.Run("version and invalid arguments", func(t *testing.T) {
 		if got := run(t, 0, "-v"); got != "version: test\ngit: abc123\n" {
@@ -71,6 +79,55 @@ func TestCLI(t *testing.T) {
 		run(t, 1, "--check", host, port)
 		if out := run(t, 0, "-c", "1", host, port); !strings.Contains(out, "Failed(") || !strings.Contains(out, "0 successful, 1 failed.") {
 			t.Fatal(out)
+		}
+	})
+	t.Run("TCP through HTTP and HTTPS proxies", func(t *testing.T) {
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect || r.RequestURI != r.Host {
+				t.Errorf("unexpected proxy request %s %q, Host %q", r.Method, r.RequestURI, r.Host)
+			}
+			if r.Host != "target.invalid:443" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		})
+		proxy := httptest.NewServer(handler)
+		defer proxy.Close()
+		if out := run(t, 0, "--check", "target.invalid", "443", "-x", proxy.URL); out != "" {
+			t.Fatalf("successful proxy check should be silent: %q", out)
+		}
+		// This address is reachable directly. Refusal must not trigger a direct retry.
+		run(t, 1, "--check", proxy.Listener.Addr().String(), "-x", proxy.URL)
+
+		secure := httptest.NewTLSServer(handler)
+		defer secure.Close()
+		args := []string{"--check", "-T", "5s", "target.invalid:443", "-x", secure.URL}
+		if out := run(t, 1, args...); !strings.Contains(out, "certificate") {
+			t.Fatalf("expected an untrusted proxy certificate error, got %q", out)
+		}
+		if runtime.GOOS == "linux" { // macOS and Windows use native trust stores.
+			ca := filepath.Join(t.TempDir(), "proxy.pem")
+			cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: secure.Certificate().Raw})
+			if err := os.WriteFile(ca, cert, 0600); err != nil {
+				t.Fatal(err)
+			}
+			runWithEnv(t, []string{"SSL_CERT_FILE=" + ca}, 0, args...)
+		}
+	})
+	t.Run("TCP through SOCKS5 proxy", func(t *testing.T) {
+		ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		defer ln.Close()
+		for exit, reply := range []byte{0, 5} { // success, connection refused
+			ln.SetDeadline(time.Now().Add(5 * time.Second))
+			wg.Go(func() { serveSOCKS5(t, ln, reply) })
+			run(t, exit, "--check", "target.invalid", "443", "-x", "socks5://"+ln.Addr().String())
+			wg.Wait()
 		}
 	})
 	t.Run("IPv6", func(t *testing.T) {
@@ -137,4 +194,29 @@ func TestCLI(t *testing.T) {
 			t.Fatalf("interrupt: %v\n%s", err, out.String())
 		}
 	})
+}
+
+func serveSOCKS5(t *testing.T, ln net.Listener, reply byte) {
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	// No authentication, then CONNECT by hostname to port 443.
+	for _, step := range []struct{ request, response string }{
+		{"\x05\x01\x00", "\x05\x00"},
+		{"\x05\x01\x00\x03\x0etarget.invalid\x01\xbb", string([]byte{5, reply, 0, 1, 127, 0, 0, 1, 0, 80})},
+	} {
+		buf := make([]byte, len(step.request))
+		if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != step.request {
+			t.Errorf("SOCKS5 got %q, %v, want %q", buf, err, step.request)
+			return
+		}
+		if _, err := io.WriteString(conn, step.response); err != nil {
+			t.Error(err)
+			return
+		}
+	}
 }
