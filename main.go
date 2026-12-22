@@ -197,6 +197,18 @@ func positiveDuration(name, value string) (time.Duration, error) {
 
 func (o *options) newProbe(target *url.URL, timeout time.Duration) (ping.Ping, error) {
 	op := &ping.Option{Timeout: timeout, UA: o.userAgent, Direct: o.direct}
+	if o.proxy != "" {
+		proxy, err := ping.ParseAddress(o.proxy)
+		if err != nil || (proxy.Scheme != "http" && proxy.Scheme != "https" && proxy.Scheme != "socks5") {
+			return nil, fmt.Errorf("invalid proxy URL (expected http, https or socks5)")
+		}
+		if port := proxy.Port(); port != "" {
+			if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+				return nil, fmt.Errorf("invalid proxy port (expected 1-65535)")
+			}
+		}
+		op.Proxy = proxy
+	}
 	if err := o.configureConnection(target, op); err != nil {
 		return nil, err
 	}
@@ -211,18 +223,6 @@ func (o *options) newProbe(target *url.URL, timeout time.Duration) (ping.Ping, e
 			return nil, err
 		}
 		op.Resolver = resolver
-	}
-	if o.proxy != "" {
-		proxy, err := ping.ParseAddress(o.proxy)
-		if err != nil || (proxy.Scheme != "http" && proxy.Scheme != "https" && proxy.Scheme != "socks5") {
-			return nil, fmt.Errorf("invalid proxy URL (expected http, https or socks5)")
-		}
-		if port := proxy.Port(); port != "" {
-			if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-				return nil, fmt.Errorf("invalid proxy port (expected 1-65535)")
-			}
-		}
-		op.Proxy = proxy
 	}
 	if target.Scheme == "tcp" {
 		port, _ := strconv.Atoi(target.Port()) // validated by parseTarget

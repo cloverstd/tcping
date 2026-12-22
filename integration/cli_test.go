@@ -209,6 +209,10 @@ func TestCLI(t *testing.T) {
 		defer s.Close()
 		_, port, _ := net.SplitHostPort(s.Listener.Addr().String())
 		env := []string{"HTTP_PROXY=" + s.URL, "NO_PROXY=", "no_proxy="}
+		// Only the IPv4 proxy should be contacted, even for an IPv6 origin.
+		if got := runWithEnv(t, env, 0, "--source-ip", "127.0.0.1", "-c", "1", "http://[2001:db8::1]/"); !strings.Contains(got, "status=404") {
+			t.Fatal(got)
+		}
 		args := []string{"--target-ip", "127.0.0.1", "-c", "1", "http://service.test:" + port}
 		if got := runWithEnv(t, env, 1, args...); !strings.Contains(got, "--direct") {
 			t.Fatal(got)

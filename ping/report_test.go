@@ -147,7 +147,7 @@ func TestCheckEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	var e probeEvent
-	if err := json.Unmarshal(b.Bytes(), &e); err != nil || e.Type != "check" || !e.Connected || e.Success || e.Error != "status" || strings.Contains(b.String(), "secret") {
+	if err := json.Unmarshal(b.Bytes(), &e); err != nil || e.Type != "check" || e.Port != 443 || !e.Connected || e.Success || e.Error != "status" || strings.Contains(b.String(), "secret") {
 		t.Fatal(err, b.String())
 	}
 }

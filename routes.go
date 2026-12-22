@@ -91,37 +91,32 @@ func (o options) probes(target *url.URL, timeout time.Duration) ([]probeGroup, e
 	return groups, nil
 }
 
-// Respect HTTP_PROXY, HTTPS_PROXY and NO_PROXY even when a comparison or IP
-// pin cannot be performed through a proxy. Never silently bypass the proxy.
-func (o options) requireDirect(target *url.URL) error {
-	if o.proxy != "" {
-		return fmt.Errorf("this option requires a direct connection, remove -x")
-	}
-	if o.direct || target.Scheme == "tcp" {
-		return nil
-	}
-	u := *target
-	switch u.Scheme {
-	case "ws":
-		u.Scheme = "http"
-	case "wss":
-		u.Scheme = "https"
-	}
-	proxy, err := http.ProxyFromEnvironment(&http.Request{URL: &u})
-	if err != nil {
-		return err
-	}
-	if proxy != nil {
-		return fmt.Errorf("an environment proxy is active, use --direct to explicitly allow a direct connection")
-	}
-	return nil
-}
-
+// Infer the address family from the first hop, which can be a proxy
+// selected by HTTP_PROXY, HTTPS_PROXY and NO_PROXY.
 func (o options) configureConnection(target *url.URL, op *ping.Option) error {
-	if o.dual || o.compareDNS || o.targetIP != "" || o.http3 {
-		if err := o.requireDirect(target); err != nil {
+	if op.Proxy == nil && !op.Direct && target.Scheme != "tcp" {
+		u := *target
+		switch u.Scheme {
+		case "ws":
+			u.Scheme = "http"
+		case "wss":
+			u.Scheme = "https"
+		}
+		proxy, err := http.ProxyFromEnvironment(&http.Request{URL: &u})
+		if err != nil {
 			return err
 		}
+		op.Proxy = proxy
+	}
+	peer := target
+	if op.Proxy != nil {
+		if o.dual || o.compareDNS || o.targetIP != "" || o.http3 {
+			if o.proxy != "" {
+				return fmt.Errorf("this option requires a direct connection, remove -x")
+			}
+			return fmt.Errorf("an environment proxy is active, use --direct to explicitly allow a direct connection")
+		}
+		peer = op.Proxy
 	}
 	if o.http2 || o.http3 {
 		if target.Scheme != "https" {
@@ -164,17 +159,18 @@ func (o options) configureConnection(target *url.URL, op *ping.Option) error {
 		}
 		family = ipFamily(ip)
 		op.TargetIP = ip.String()
-	} else if family == 0 && o.proxy == "" {
-		if ip := net.ParseIP(target.Hostname()); ip != nil {
+	} else if family == 0 {
+		if ip := net.ParseIP(peer.Hostname()); ip != nil {
 			family = ipFamily(ip)
 		}
 	}
 	if o.source != "" {
 		ip, err := netip.ParseAddr(o.source)
-		if err != nil || ip.IsUnspecified() || ip.IsMulticast() {
+		normalized := ip.Unmap().WithZone("")
+		if err != nil || normalized.IsUnspecified() || normalized.IsMulticast() {
 			return fmt.Errorf("invalid --source-ip %q", o.source)
 		}
-		op.SourceIP, op.SourceZone = ip.Unmap().AsSlice(), ip.Zone()
+		op.SourceIP, op.SourceZone = normalized.AsSlice(), ip.Unmap().Zone()
 		if family != 0 && family != ipFamily(op.SourceIP) {
 			return fmt.Errorf("--source-ip does not match the requested address family")
 		}

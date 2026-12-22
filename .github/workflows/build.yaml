@@ -132,7 +132,9 @@ jobs:
     if: >-
       github.repository == 'cloverstd/tcping' && github.event_name == 'push' &&
       startsWith(github.ref, 'refs/tags/v')
-    concurrency: homebrew-tap
+    concurrency:
+      group: homebrew-tap
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

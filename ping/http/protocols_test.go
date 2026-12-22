@@ -259,3 +259,11 @@ func TestZeroDurationPhases(t *testing.T) {
 		}
 	}
 }
+
+func TestQUICHost(t *testing.T) {
+	for host, want := range map[string]string{"bücher.example": "xn--bcher-kva.example", "fe80::1%eth0": "fe80::1%eth0", "127.0.0.1": "127.0.0.1"} {
+		if got, err := quicHost(host); err != nil || got != want {
+			t.Errorf("%q gave %q, %v", host, got, err)
+		}
+	}
+}

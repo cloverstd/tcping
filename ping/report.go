@@ -82,6 +82,14 @@ type probeEvent struct {
 
 func event(u *url.URL, s *Stats, now time.Time) probeEvent {
 	port, _ := strconv.Atoi(u.Port())
+	if u.Port() == "" {
+		switch u.Scheme {
+		case "https", "wss":
+			port = 443
+		case "http", "ws", "tcp":
+			port = 80
+		}
+	}
 	r := probeEvent{
 		Type: "probe", Timestamp: now.UTC(), Target: SafeTarget(u), Host: u.Hostname(), Port: port,
 		Protocol: u.Scheme, Address: s.Address, Proxied: s.Proxied,

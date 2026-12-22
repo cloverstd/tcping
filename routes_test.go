@@ -28,6 +28,8 @@ func TestInvalidProbeOptions(t *testing.T) {
 		{"--compare-direct", "localhost"},
 		{"--direct", "-x", "http://localhost", "localhost"},
 		{"--source-ip", "bad", "localhost"},
+		{"--source-ip", "::ffff:0.0.0.0", "localhost"},
+		{"--source-ip", "::%lo", "localhost"},
 		{"--target-ip=", "localhost"},
 		{"--interface=", "localhost"},
 		{"--proxy=", "localhost"},

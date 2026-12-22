@@ -6,13 +6,22 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"golang.org/x/net/idna"
 )
+
+func quicHost(host string) (string, error) {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return host, nil
+	}
+	return idna.Lookup.ToASCII(host)
+}
 
 // Each probe owns its transport and UDP socket. Use the request context for
 // the handshake: the HTTP/3 connection pool normally detaches dials from it.
@@ -21,6 +30,10 @@ func (p *Ping) quicClient(req *http.Request, trace *Trace) (*http.Client, func()
 	host := req.URL.Hostname()
 	if op.TargetIP != "" {
 		host = op.TargetIP
+	}
+	host, err := quicHost(host)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid HTTP/3 hostname: %w", err)
 	}
 	port := 443
 	if req.URL.Port() != "" {
