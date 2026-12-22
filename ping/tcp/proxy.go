@@ -5,21 +5,57 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"sync"
+	"time"
 
+	"github.com/cloverstd/tcping/ping"
 	"golang.org/x/net/proxy"
 )
 
-func (p *Ping) dial(ctx context.Context) (net.Conn, error) {
+// dialer records the actual TCP peer and separates the first hop from
+// tunnel negotiation. Each probe owns its dialer, including SOCKS5's
+// forwarding Dialer, so all paths apply the same source and DNS options.
+type dialer struct {
+	option      *ping.Option
+	stats       *ping.Stats
+	connectedAt time.Time
+}
+
+func (d *dialer) Dial(network, address string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, address)
+}
+
+func (d *dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	start := time.Now()
+	conn, err := d.option.DialContext(ctx, network, address)
+	end := time.Now()
+	var dnsErr *net.DNSError
+	if !errors.As(err, &dnsErr) {
+		phase := "connect"
+		if d.stats.Proxied {
+			phase = "proxy_connect"
+		}
+		d.stats.Phases[phase] = end.Sub(start) - d.stats.DNSDuration
+	}
+	if err == nil {
+		d.connectedAt = end
+		d.stats.Address = conn.RemoteAddr().String()
+	}
+	return conn, err
+}
+
+func (p *Ping) dial(ctx context.Context, stats *ping.Stats) (net.Conn, error) {
 	op := p.option
+	d := &dialer{option: op, stats: stats}
 	u := op.Proxy
 	if u == nil {
-		return op.DialContext(ctx, "tcp", p.address)
+		return d.DialContext(ctx, "tcp", p.address)
 	}
 	switch u.Scheme {
 	case "socks5":
@@ -32,17 +68,21 @@ func (p *Ping) dial(ctx context.Context) (net.Conn, error) {
 			password, _ := u.User.Password()
 			auth = &proxy.Auth{User: u.User.Username(), Password: password}
 		}
-		d, err := proxy.SOCKS5(network, proxyAddress(u, "1080"), auth, &net.Dialer{Resolver: op.Resolver})
+		socks, err := proxy.SOCKS5(network, proxyAddress(u, "1080"), auth, d)
 		if err != nil {
 			return nil, err
 		}
-		dialer, ok := d.(proxy.ContextDialer)
+		tunnel, ok := socks.(proxy.ContextDialer)
 		if !ok {
 			return nil, fmt.Errorf("SOCKS5 dialer does not support cancellation")
 		}
-		return dialer.DialContext(ctx, "tcp", p.address)
+		conn, err := tunnel.DialContext(ctx, "tcp", p.address)
+		if !d.connectedAt.IsZero() {
+			stats.Phases["tunnel"] = time.Since(d.connectedAt)
+		}
+		return conn, err
 	case "http", "https":
-		return p.dialHTTPProxy(ctx, u)
+		return p.dialHTTPProxy(ctx, u, d)
 	default:
 		return nil, fmt.Errorf("unsupported proxy scheme %q", u.Scheme)
 	}
@@ -55,22 +95,32 @@ func proxyAddress(u *url.URL, defaultPort string) string {
 	return net.JoinHostPort(u.Hostname(), defaultPort)
 }
 
-func (p *Ping) dialHTTPProxy(ctx context.Context, u *url.URL) (net.Conn, error) {
+func (p *Ping) dialHTTPProxy(ctx context.Context, u *url.URL, d *dialer) (net.Conn, error) {
 	port := "80"
 	if u.Scheme == "https" {
 		port = "443"
 	}
-	raw, err := p.option.DialContext(ctx, "tcp", proxyAddress(u, port))
+	raw, err := d.DialContext(ctx, "tcp", proxyAddress(u, port))
 	if err != nil {
 		return nil, err
 	}
-	// CONNECT reads and writes must also stop on timeout or Ctrl+C.
-	stop := context.AfterFunc(ctx, func() { raw.Close() })
 	conn := raw
 	if u.Scheme == "https" {
-		conn = tls.Client(raw, &tls.Config{ServerName: u.Hostname()})
+		client := tls.Client(raw, &tls.Config{ServerName: u.Hostname()})
+		start := time.Now()
+		err := client.HandshakeContext(ctx)
+		d.stats.Phases["proxy_tls"] = time.Since(start)
+		if err != nil {
+			raw.Close()
+			return nil, fmt.Errorf("proxy TLS: %w", err)
+		}
+		conn = client
 	}
+	// CONNECT reads and writes must also stop on timeout or Ctrl+C.
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	start := time.Now()
 	conn, err = connect(conn, p.address, u.User)
+	d.stats.Phases["tunnel"] = time.Since(start)
 	if !stop() {
 		return nil, ctx.Err()
 	}

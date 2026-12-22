@@ -5,6 +5,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"net"
@@ -161,6 +162,63 @@ func TestCLI(t *testing.T) {
 		out := run(t, 0, "-c", "1", "--meta", "--http-method", "HEAD", "--user-agent", "cli-test", s.URL+"/health?q=1")
 		if !strings.Contains(out, "status=204") || !strings.Contains(out, "response_body=") {
 			t.Fatal(out)
+		}
+	})
+	t.Run("JSON health rules and certificate lifetime", func(t *testing.T) {
+		s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Check") != "ok" {
+				t.Error("missing header")
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		s.EnableHTTP2 = true
+		s.StartTLS()
+		defer s.Close()
+		if runtime.GOOS != "linux" {
+			t.Skip("requires SSL_CERT_FILE")
+		}
+		ca := filepath.Join(t.TempDir(), "ca.pem")
+		if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"--direct", "-H", "X-Check: ok", "--check", "--format", "json", "--http2", s.URL + "/health?token=private"}
+		for _, tc := range []struct {
+			flags  []string
+			exit   int
+			reason string
+		}{
+			{nil, 1, "status"},
+			{[]string{"--expect-status", "200,204", "--cert-expire-days", "1"}, 0, ""},
+			{[]string{"--expect-status", "204", "--cert-expire-days", "106751"}, 1, "cert"},
+			{[]string{"--expect-status", "204", "--max-time", "1ns"}, 1, "max_time"},
+		} {
+			out := runWithEnv(t, []string{"SSL_CERT_FILE=" + ca}, tc.exit, append(args, tc.flags...)...)
+			var event struct {
+				Success bool
+				Error   string
+				Status  int
+				Proto   string `json:"http_version"`
+			}
+			if json.Unmarshal([]byte(out), &event) != nil || strings.Contains(out, "private") || event.Success != (tc.exit == 0) || event.Status != 204 || event.Error != tc.reason || event.Proto != "HTTP/2.0" {
+				t.Fatalf("bad JSON check %q", out)
+			}
+		}
+	})
+	t.Run("direct options honor environment proxies", func(t *testing.T) {
+		s := httptest.NewServer(http.NotFoundHandler())
+		defer s.Close()
+		_, port, _ := net.SplitHostPort(s.Listener.Addr().String())
+		env := []string{"HTTP_PROXY=" + s.URL, "NO_PROXY=", "no_proxy="}
+		// Only the IPv4 proxy should be contacted, even for an IPv6 origin.
+		if got := runWithEnv(t, env, 0, "--source-ip", "127.0.0.1", "-c", "1", "http://[2001:db8::1]/"); !strings.Contains(got, "status=404") {
+			t.Fatal(got)
+		}
+		args := []string{"--target-ip", "127.0.0.1", "-c", "1", "http://service.test:" + port}
+		if got := runWithEnv(t, env, 1, args...); !strings.Contains(got, "--direct") {
+			t.Fatal(got)
+		}
+		if got := runWithEnv(t, env, 0, append(args, "--direct")...); !strings.Contains(got, "status=404") {
+			t.Fatal(got)
 		}
 	})
 	t.Run("interrupt during first request", func(t *testing.T) {

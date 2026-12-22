@@ -48,6 +48,11 @@ func TestProxyTunnelMetadata(t *testing.T) {
 	if _, ok := stats.Extra.(tcp.Meta); !ok || stats.Error != nil || !stats.Connected || stats.Address != u.Host {
 		t.Fatalf("expected TLS metadata through the tunnel, got %+v", stats)
 	}
+	checkPhases(t, stats, "proxy_connect", "tunnel", "tls")
+	if !stats.Proxied || !stats.CertExpiry.Equal(target.Certificate().NotAfter) ||
+		!strings.Contains(stats.FormatMeta(), "proxy_connect=") || !strings.Contains(stats.FormatMeta(), "tunnel=") {
+		t.Fatalf("missing proxy metadata: %+v", stats)
+	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +84,14 @@ func TestStalledProxy(t *testing.T) {
 				if stats.Connected || !errors.Is(stats.Error, context.Canceled) {
 					t.Fatalf("expected cancellation, got %+v", stats)
 				}
+				if !stats.Proxied || stats.Address != ln.Addr().String() {
+					t.Fatalf("missing proxy address: %+v", stats)
+				}
+				if scheme == "https" {
+					checkPhases(t, stats, "proxy_connect", "proxy_tls")
+				} else {
+					checkPhases(t, stats, "proxy_connect", "tunnel")
+				}
 			case <-time.After(2 * time.Second):
 				t.Fatal("cancellation left the proxy handshake running")
 			}
@@ -99,4 +112,49 @@ func TestProxyRejectsOversizedResponse(t *testing.T) {
 	if stats.Error == nil || stats.Connected {
 		t.Fatalf("accepted oversized CONNECT response: %+v", stats)
 	}
+}
+
+func TestSOCKS5SourceAddress(t *testing.T) {
+	// Some systems require a configured alias to bind an alternate loopback IP.
+	source := net.ParseIP("127.0.0.2")
+	test, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: source})
+	if err != nil {
+		t.Skipf("alternate loopback unavailable: %v", err)
+	}
+	test.Close()
+	ln := listen(t, "tcp4", "127.0.0.1:0")
+	ln.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
+	op := &ping.Option{
+		Proxy:    &url.URL{Scheme: "socks5", Host: ln.Addr().String()},
+		Network:  "tcp4",
+		SourceIP: source,
+	}
+	result := make(chan *ping.Stats, 1)
+	go func() { result <- tcp.New("target.invalid", 443, op, false).Ping(t.Context()) }()
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if got := conn.RemoteAddr().(*net.TCPAddr).IP; !got.Equal(source) {
+		t.Errorf("got source %s, want %s", got, source)
+	}
+	for _, step := range []struct{ request, response string }{
+		{"\x05\x01\x00", "\x05\x00"},
+		{"\x05\x01\x00\x03\x0etarget.invalid\x01\xbb", "\x05\x00\x00\x01\x7f\x00\x00\x01\x00P"},
+	} {
+		buf := make([]byte, len(step.request))
+		if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != step.request {
+			t.Fatalf("unexpected SOCKS5 request %q, %v", buf, err)
+		}
+		if _, err := io.WriteString(conn, step.response); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stats := <-result
+	if !stats.Connected || stats.Error != nil || !stats.Proxied || stats.Address != ln.Addr().String() {
+		t.Fatalf("unexpected SOCKS5 result: %+v", stats)
+	}
+	checkPhases(t, stats, "proxy_connect", "tunnel")
 }

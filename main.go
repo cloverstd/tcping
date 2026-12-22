@@ -15,7 +15,6 @@ import (
 	"github.com/cloverstd/tcping/ping/http"
 	"github.com/cloverstd/tcping/ping/tcp"
 	"github.com/spf13/cobra"
-	"golang.org/x/term"
 )
 
 var (
@@ -24,25 +23,37 @@ var (
 )
 
 type options struct {
-	version, quiet, continuous, meta bool
-	check                            bool
-	ipv4, ipv6                       bool
-	counter                          int
-	timeout, interval                string
-	method, userAgent, proxy         string
-	dnsServers                       []string
+	version, quiet, continuous, meta        bool
+	check                                   bool
+	ipv4, ipv6                              bool
+	counter                                 int
+	timeout, interval                       string
+	method, userAgent, proxy                string
+	dnsServers                              []string
+	dual, compareDNS, compareDirect, direct bool
+	source, iface, targetIP                 string
+	headers                                 []string
+	http2, http3                            bool
+	format                                  string
+	detailed, timestamp                     bool
+	expectStatus, maxTime                   string
+	certDays                                int
 }
 
 func newCommand() *cobra.Command {
 	var o options
 	cmd := &cobra.Command{
 		Use:          "tcping [flags] host|URL [port]",
-		Short:        "Measure TCP connection time or HTTP response time",
+		Short:        "Measure TCP, HTTP(S) or WebSocket latency",
 		SilenceUsage: true,
 		Example: `  tcping example.com 443
   tcping -6 -c 2 '[::1]:8080'
   tcping --check example.com 443 -x socks5://127.0.0.1:1080
-  tcping --meta https://example.com/
+  tcping --dual-stack -c 20 --stats https://example.com/
+  tcping --compare-dns -D 1.1.1.1 -D 8.8.8.8 example.com 443
+  tcping --check --expect-status 200,204 --max-time 500ms https://example.com/
+  tcping --http3 --meta https://example.com/
+  tcping --format jsonl wss://example.com/ws
   tcping -q -c 10 -I 250ms localhost 8080`,
 		RunE: o.run,
 	}
@@ -51,7 +62,7 @@ func newCommand() *cobra.Command {
 	f.IntVarP(&o.counter, "counter", "c", ping.DefaultCounter, "Number of probes (0 runs until interrupted)")
 	f.BoolVarP(&o.continuous, "continuous", "t", false, "Run until interrupted (same as -c 0)")
 	f.BoolVarP(&o.quiet, "quiet", "q", false, "Print only the summary")
-	f.BoolVar(&o.check, "check", false, "Probe once and return success for a TCP connection or HTTP 200")
+	f.BoolVar(&o.check, "check", false, "Check TCP, HTTP (default 200) or a WebSocket handshake once")
 	cmd.MarkFlagsMutuallyExclusive("check", "counter")
 	cmd.MarkFlagsMutuallyExclusive("check", "continuous")
 	f.BoolVarP(&o.ipv4, "ipv4", "4", false, "Dial using IPv4 only")
@@ -63,6 +74,27 @@ func newCommand() *cobra.Command {
 	f.StringVar(&o.method, "http-method", "GET", "HTTP request method")
 	f.StringVar(&o.userAgent, "user-agent", "tcping", "HTTP User-Agent header")
 	f.StringVarP(&o.proxy, "proxy", "x", "", "Proxy URL for TCP and HTTP(S) probes (http, https, socks5)")
+	f.BoolVar(&o.dual, "dual-stack", false, "Compare IPv4 and IPv6 concurrently (direct hostname)")
+	f.BoolVar(&o.compareDNS, "compare-dns", false, "Compare two or more -D resolvers concurrently (direct hostname)")
+	f.BoolVar(&o.compareDirect, "compare-direct", false, "Also probe directly alongside the explicit -x proxy")
+	f.BoolVar(&o.direct, "direct", false, "Ignore environment proxies for this request")
+	f.StringVar(&o.source, "source-ip", "", "Bind the connection to this local IP")
+	f.StringVar(&o.iface, "interface", "", "Bind to a source address on this interface")
+	f.StringVar(&o.targetIP, "target-ip", "", "Dial this IP while retaining the hostname for Host and TLS SNI")
+	f.StringArrayVarP(&o.headers, "header", "H", nil, "HTTP or WebSocket header 'Name: value' (repeatable)")
+	f.BoolVar(&o.http2, "http2", false, "Require HTTP/2 over HTTPS")
+	f.BoolVar(&o.http3, "http3", false, "Require HTTP/3 over QUIC (direct HTTPS)")
+	f.StringVar(&o.format, "format", "text", "Output format: text, json (summary) or jsonl (stream)")
+	f.BoolVar(&o.detailed, "stats", false, "Show percentiles, jitter, availability and failure details")
+	f.BoolVar(&o.timestamp, "timestamp", false, "Timestamp each text result")
+	f.StringVar(&o.expectStatus, "expect-status", "", "Allowed HTTP status codes for --check, e.g. 200,204")
+	f.StringVar(&o.maxTime, "max-time", "", "Fail --check if the total time exceeds this duration")
+	f.IntVar(&o.certDays, "cert-expire-days", 0, "Require this many days of certificate validity for HTTPS/WSS --check")
+	cmd.MarkFlagsMutuallyExclusive("http2", "http3")
+	cmd.MarkFlagsMutuallyExclusive("source-ip", "interface")
+	cmd.MarkFlagsMutuallyExclusive("direct", "proxy")
+	cmd.MarkFlagsMutuallyExclusive("dual-stack", "compare-dns", "compare-direct", "check")
+	cmd.MarkFlagsMutuallyExclusive("dual-stack", "ipv4", "ipv6")
 	return cmd
 }
 
@@ -81,8 +113,10 @@ func (o *options) run(cmd *cobra.Command, args []string) error {
 	if len(args) > 2 {
 		return fmt.Errorf("expected a host or URL and an optional port")
 	}
-	if o.ipv4 && o.ipv6 {
-		return fmt.Errorf("-4 and -6 are mutually exclusive")
+	for _, name := range []string{"target-ip", "source-ip", "interface", "proxy"} {
+		if f := cmd.Flags().Lookup(name); f.Changed && f.Value.String() == "" {
+			return fmt.Errorf("--%s requires a value", name)
+		}
 	}
 	if o.counter < 0 || (o.continuous && cmd.Flags().Changed("counter") && o.counter != 0) {
 		return fmt.Errorf("use -c with a non-negative count or -t to run continuously")
@@ -103,35 +137,29 @@ func (o *options) run(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	probe, err := o.newProbe(target, timeout)
+	if o.format != "text" && o.format != "json" && o.format != "jsonl" {
+		return fmt.Errorf("invalid --format (expected text, json or jsonl)")
+	}
+	policy, err := o.checkPolicy(cmd, target)
+	if err != nil {
+		return err
+	}
+	groups, err := o.probes(target, timeout)
 	if err != nil {
 		return err
 	}
 	if o.check {
-		stats := probe.Ping(cmd.Context())
-		if stats.Error != nil {
-			return stats.Error
+		stats := groups[0].probe.Ping(cmd.Context())
+		err := policy.evaluate(stats)
+		if o.format != "text" {
+			if e := ping.WriteCheck(out, o.format, target, stats, err); e != nil {
+				return e
+			}
+			cmd.SilenceErrors = true
 		}
-		if status := stats.Meta["status"]; status != nil && status != http.Int(200) {
-			return fmt.Errorf("HTTP status %s (expected 200)", status)
-		}
-		return nil
+		return err
 	}
-
-	pinger := ping.NewPinger(out, target, probe, interval, o.counter)
-	pinger.Quiet = o.quiet
-	if f, ok := out.(*os.File); ok {
-		pinger.Color = os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" && term.IsTerminal(int(f.Fd()))
-	}
-	go pinger.Ping()
-	select {
-	case <-cmd.Context().Done():
-		pinger.Stop()
-		<-pinger.Done()
-	case <-pinger.Done():
-	}
-	pinger.Summarize()
-	return nil
+	return o.measure(cmd.Context(), out, target, groups, interval)
 }
 
 func parseTarget(args []string) (*url.URL, error) {
@@ -147,7 +175,7 @@ func parseTarget(args []string) (*url.URL, error) {
 		port = args[1]
 	} else if port == "" {
 		port = "80"
-		if u.Scheme == "https" {
+		if u.Scheme == "https" || u.Scheme == "wss" {
 			port = "443"
 		}
 	}
@@ -168,19 +196,7 @@ func positiveDuration(name, value string) (time.Duration, error) {
 }
 
 func (o *options) newProbe(target *url.URL, timeout time.Duration) (ping.Ping, error) {
-	op := &ping.Option{Timeout: timeout, UA: o.userAgent}
-	if o.ipv4 {
-		op.Network = "tcp4"
-	} else if o.ipv6 {
-		op.Network = "tcp6"
-	}
-	if len(o.dnsServers) > 0 {
-		resolver, err := newResolver(o.dnsServers)
-		if err != nil {
-			return nil, err
-		}
-		op.Resolver = resolver
-	}
+	op := &ping.Option{Timeout: timeout, UA: o.userAgent, Direct: o.direct}
 	if o.proxy != "" {
 		proxy, err := ping.ParseAddress(o.proxy)
 		if err != nil || (proxy.Scheme != "http" && proxy.Scheme != "https" && proxy.Scheme != "socks5") {
@@ -192,6 +208,21 @@ func (o *options) newProbe(target *url.URL, timeout time.Duration) (ping.Ping, e
 			}
 		}
 		op.Proxy = proxy
+	}
+	if err := o.configureConnection(target, op); err != nil {
+		return nil, err
+	}
+	if o.ipv4 {
+		op.Network = "tcp4"
+	} else if o.ipv6 {
+		op.Network = "tcp6"
+	}
+	if len(o.dnsServers) > 0 {
+		resolver, err := newResolver(o.dnsServers)
+		if err != nil {
+			return nil, err
+		}
+		op.Resolver = resolver
 	}
 	if target.Scheme == "tcp" {
 		port, _ := strconv.Atoi(target.Port()) // validated by parseTarget
