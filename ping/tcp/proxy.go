@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 
 	"golang.org/x/net/proxy"
 )
@@ -69,7 +70,7 @@ func (p *Ping) dialHTTPProxy(ctx context.Context, u *url.URL) (net.Conn, error) 
 	if u.Scheme == "https" {
 		conn = tls.Client(raw, &tls.Config{ServerName: u.Hostname()})
 	}
-	err = connect(conn, p.address, u.User)
+	conn, err = connect(conn, p.address, u.User)
 	if !stop() {
 		return nil, ctx.Err()
 	}
@@ -80,7 +81,7 @@ func (p *Ping) dialHTTPProxy(ctx context.Context, u *url.URL) (net.Conn, error) 
 	return conn, nil
 }
 
-func connect(conn net.Conn, target string, user *url.Userinfo) error {
+func connect(conn net.Conn, target string, user *url.Userinfo) (net.Conn, error) {
 	req := &http.Request{
 		Method: http.MethodConnect,
 		URL:    &url.URL{Host: target},
@@ -92,16 +93,37 @@ func connect(conn net.Conn, target string, user *url.Userinfo) error {
 		req.Header.Set("Proxy-Authorization", "Basic "+credentials)
 	}
 	if err := req.Write(conn); err != nil {
-		return fmt.Errorf("write CONNECT: %w", err)
+		return nil, fmt.Errorf("write CONNECT: %w", err)
 	}
 	// A successful CONNECT switches protocols at the end of the headers.
 	// Never drain a response body on the tunnel.
-	resp, err := http.ReadResponse(bufio.NewReader(io.LimitReader(conn, 64<<10)), req)
+	reader := bufio.NewReader(io.LimitReader(conn, 64<<10))
+	resp, err := http.ReadResponse(reader, req)
 	if err != nil {
-		return fmt.Errorf("read CONNECT response: %w", err)
+		return nil, fmt.Errorf("read CONNECT response: %w", err)
 	}
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("proxy CONNECT failed: %d", resp.StatusCode)
+		return nil, fmt.Errorf("proxy CONNECT failed: %d", resp.StatusCode)
 	}
-	return nil
+	if reader.Buffered() > 0 {
+		// The target may have sent a banner in the same packet. Drain just
+		// the buffered bytes before reading directly from the unbounded tunnel.
+		return &tunnelConn{Conn: conn, reader: reader}, nil
+	}
+	return conn, nil
+}
+
+type tunnelConn struct {
+	net.Conn
+	readMu sync.Mutex
+	reader *bufio.Reader
+}
+
+func (c *tunnelConn) Read(b []byte) (int, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if c.reader.Buffered() > 0 {
+		return c.reader.Read(b)
+	}
+	return c.Conn.Read(b)
 }
