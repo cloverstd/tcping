@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -20,7 +21,12 @@ func quicHost(host string) (string, error) {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return host, nil
 	}
-	return idna.Lookup.ToASCII(host)
+	for _, r := range host {
+		if r >= utf8.RuneSelf {
+			return idna.Lookup.ToASCII(host)
+		}
+	}
+	return host, nil
 }
 
 // Each probe owns its transport and UDP socket. Use the request context for
@@ -30,10 +36,6 @@ func (p *Ping) quicClient(req *http.Request, trace *Trace) (*http.Client, func()
 	host := req.URL.Hostname()
 	if op.TargetIP != "" {
 		host = op.TargetIP
-	}
-	host, err := quicHost(host)
-	if err != nil {
-		return nil, nil, fmt.Errorf("invalid HTTP/3 hostname: %w", err)
 	}
 	port := 443
 	if req.URL.Port() != "" {

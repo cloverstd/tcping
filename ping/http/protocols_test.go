@@ -59,14 +59,18 @@ func TestVersionsAndHeaders(t *testing.T) {
 				TargetIP: "127.0.0.1", SourceIP: net.ParseIP("127.0.0.1"), Network: "tcp4",
 				Headers: http.Header{"Host": {"example.org"}, "X-Trace": {"a", "b"}, "User-Agent": {"override"}},
 			}
-			p, err := New("GET", "https://example.com:"+port, op, true)
+			origin := "https://example.com:" + port
+			if version == "3" {
+				origin = "https://ＥXAMPLE.com:" + port
+			}
+			p, err := New("GET", origin, op, true)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if failed := p.Ping(t.Context()); failed.Error == nil || failed.Connected {
 				t.Fatal("accepted a certificate without a trusted root")
 			}
-			p, err = New("GET", "https://example.com:"+port, op, true)
+			p, err = New("GET", origin, op, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -261,7 +265,13 @@ func TestZeroDurationPhases(t *testing.T) {
 }
 
 func TestQUICHost(t *testing.T) {
-	for host, want := range map[string]string{"bücher.example": "xn--bcher-kva.example", "fe80::1%eth0": "fe80::1%eth0", "127.0.0.1": "127.0.0.1"} {
+	for host, want := range map[string]string{
+		"bücher.example":     "xn--bcher-kva.example",
+		"BÜCHER.example":     "xn--bcher-kva.example",
+		"probe_host.example": "probe_host.example",
+		"fe80::1%eth0":       "fe80::1%eth0",
+		"127.0.0.1":          "127.0.0.1",
+	} {
 		if got, err := quicHost(host); err != nil || got != want {
 			t.Errorf("%q gave %q, %v", host, got, err)
 		}

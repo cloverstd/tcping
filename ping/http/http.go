@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -20,6 +21,20 @@ func New(method, target string, op *ping.Option, trace bool) (*Ping, error) {
 	req, err := http.NewRequest(method, target, nil)
 	if err != nil {
 		return nil, fmt.Errorf("url or method is invalid, %w", err)
+	}
+	// Normalize the origin once before choosing a proxy or overriding the
+	// destination IP. QUIC must use the same name for DNS, Host and TLS.
+	if op.HTTPVersion == "3" {
+		host, err := quicHost(req.URL.Hostname())
+		if err != nil {
+			return nil, fmt.Errorf("invalid HTTP/3 hostname: %w", err)
+		}
+		if host != req.URL.Hostname() {
+			if port := req.URL.Port(); port != "" {
+				host = net.JoinHostPort(host, port)
+			}
+			req.URL.Host = host
+		}
 	}
 	ws := req.URL.Scheme == "ws" || req.URL.Scheme == "wss"
 	if ws {
