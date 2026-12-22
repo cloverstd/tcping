@@ -2,6 +2,7 @@ package tcp_test
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -65,13 +66,27 @@ func TestConnectionRefused(t *testing.T) {
 }
 
 func TestTLSMetadata(t *testing.T) {
-	s := httptest.NewTLSServer(http.NotFoundHandler())
+	const host = "test.invalid"
+	s := httptest.NewUnstartedServer(http.NotFoundHandler())
+	s.TLS = &tls.Config{
+		GetConfigForClient: func(info *tls.ClientHelloInfo) (*tls.Config, error) {
+			if info.ServerName != host {
+				t.Errorf("target IP override changed SNI to %q", info.ServerName)
+			}
+			return nil, nil
+		},
+	}
+	s.StartTLS()
 	defer s.Close()
 	addr := s.Listener.Addr().(*net.TCPAddr)
-	p := tcp.New(addr.IP.String(), addr.Port, &ping.Option{}, true)
+	p := tcp.New(host, addr.Port, &ping.Option{TargetIP: addr.IP.String()}, true)
 	stats := p.Ping(context.Background())
 	if _, ok := stats.Extra.(tcp.Meta); !ok || !stats.Connected || !strings.Contains(stats.Extra.String(), "notAfter=") {
 		t.Fatalf("missing TLS metadata: %+v", stats)
+	}
+	checkPhases(t, stats, "connect", "tls")
+	if stats.Proxied || stats.Address != addr.String() || stats.DNSDuration != 0 || !stats.CertExpiry.Equal(s.Certificate().NotAfter) {
+		t.Fatalf("unexpected pinned TLS result: %+v", stats)
 	}
 }
 
@@ -100,5 +115,23 @@ func TestTLSOnPlainTCP(t *testing.T) {
 	stats := tcp.New(addr.IP.String(), addr.Port, &ping.Option{}, true).Ping(context.Background())
 	if !stats.Connected || stats.Error != nil || stats.Extra == nil || !strings.HasPrefix(stats.Extra.String(), "TLS handshake failed") {
 		t.Fatalf("plain TCP should remain reachable: %+v", stats)
+	}
+}
+
+func checkPhases(t *testing.T, stats *ping.Stats, phases ...string) {
+	t.Helper()
+	if len(stats.Phases) != len(phases) {
+		t.Fatalf("got phases %v, want %v", stats.Phases, phases)
+	}
+	total := stats.DNSDuration
+	for _, phase := range phases {
+		d, ok := stats.Phases[phase]
+		if !ok || d < 0 {
+			t.Fatalf("missing or invalid %s in %v", phase, stats.Phases)
+		}
+		total += d
+	}
+	if total > stats.Duration {
+		t.Fatalf("phases overlap: %v > %v", total, stats.Duration)
 	}
 }
