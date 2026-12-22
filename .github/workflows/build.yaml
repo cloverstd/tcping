@@ -36,6 +36,7 @@ jobs:
         run: |
           make check
           go mod tidy -diff
+          python3 -B -m unittest discover -s scripts
       - name: Unit tests with race detection
         if: runner.os == 'Linux'
         run: |
@@ -125,3 +126,46 @@ jobs:
           sha256sum tcping-*.tar.gz tcping-*.zip > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
             --title "$GITHUB_REF_NAME" tcping-*.tar.gz tcping-*.zip SHA256SUMS
+
+  homebrew:
+    needs: release
+    if: >-
+      github.repository == 'cloverstd/tcping' && github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v')
+    concurrency: homebrew-tap
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Generate formula for the latest stable release
+        id: formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 0
+          gh api repos/cloverstd/tcping/releases/latest > "$RUNNER_TEMP/release.json"
+          # A rerun of an older release must not downgrade the tap.
+          [[ "$(jq -r .tag_name "$RUNNER_TEMP/release.json")" == "$GITHUB_REF_NAME" ]] || exit 0
+          python3 -I scripts/homebrew.py < "$RUNNER_TEMP/release.json" > "$RUNNER_TEMP/tcping-go.rb"
+          ruby -c "$RUNNER_TEMP/tcping-go.rb"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - name: Update cloverstd/homebrew-tap if configured
+        if: steps.formula.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::notice::Skipping tap update because HOMEBREW_TAP_TOKEN is unset"
+            exit 0
+          fi
+          path=repos/cloverstd/homebrew-tap/contents/tcping-go.rb
+          formula="$RUNNER_TEMP/tcping-go.rb"
+          sha=$(gh api "$path" --jq .sha)
+          [[ "$sha" != "$(git hash-object "$formula")" ]] || exit 0
+          gh api --method PUT "$path" --silent -f sha="$sha" \
+            -f message="Update tcping-go to $GITHUB_REF_NAME" -f content="$(base64 -w0 "$formula")"
