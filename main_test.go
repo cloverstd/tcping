@@ -49,7 +49,9 @@ func TestInvalidArgs(t *testing.T) {
 		{"-4", "-6", "localhost"}, {"-c", "-2", "localhost"}, {"-t", "-c", "2", "localhost"},
 		{"-T", "0", "localhost"}, {"-I", "-1", "localhost"}, {"-I", "bad", "localhost"},
 		{"--http-method", "bad method", "http://localhost"},
-		{"-x", "not-a-url", "https://localhost"}, {"-x", "http://localhost", "localhost"},
+		{"-x", "not-a-url", "https://localhost"}, {"-x", "ftp://localhost", "localhost"},
+		{"-x", "https://localhost:", "localhost"}, {"-x", "socks5://localhost:0", "localhost"},
+		{"-x", "http://localhost:65536", "localhost"},
 		{"-D", "[::1]:bad", "localhost"}, {"--check", "-t", "localhost"}, {"--check", "-c", "2", "localhost"},
 	} {
 		if out, err := execute(args...); err == nil || strings.Contains(out, "probes sent.") {
@@ -71,6 +73,7 @@ func TestCommand(t *testing.T) {
 		{[]string{"-6", "-c", "1", s.URL}, "0 successful, 1 failed."},
 		{[]string{"-6", "-c", "1", s.Listener.Addr().String()}, "0 successful, 1 failed."},
 		{[]string{"-x", s.URL, "-c", "1", "http://target.invalid/"}, "status=404"},
+		{[]string{"target.invalid", "443", "-x", s.URL, "-c", "1"}, "CONNECT failed: 404"},
 		{[]string{"-q", "-c", "2", "-I", "1", s.Listener.Addr().String()}, "2 successful, 0 failed."},
 	} {
 		if out, err := execute(tc.args...); err != nil || !strings.Contains(out, tc.want) {

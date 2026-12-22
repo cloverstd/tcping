@@ -50,21 +50,22 @@ jobs:
   package:
     name: Package / ${{ matrix.os }}
     needs: test
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      github.event_name == 'pull_request' || github.ref == 'refs/heads/master' ||
+      github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows
-            archs: '386 amd64 arm64'
-          - os: darwin
-            archs: 'amd64 arm64'
-          - os: linux
-            archs: '386 amd64 arm arm64 mips mipsle'
-          - os: freebsd
-            archs: '386 amd64 arm arm64'
+        # Check ARM64 archives on PRs and master. Only build the full set on demand or for a release.
+        include: >-
+          ${{ fromJSON((github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
+            && '[{"os":"windows", "archs":"386 amd64 arm64"},
+                 {"os":"darwin",  "archs":"amd64 arm64"},
+                 {"os":"linux",   "archs":"386 amd64 arm arm64 mips mipsle"},
+                 {"os":"freebsd", "archs":"386 amd64 arm arm64"}]'
+            || '[{"os":"darwin", "archs":"arm64"}, {"os":"linux", "archs":"arm64"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -86,6 +87,14 @@ jobs:
           for arch in $ARCHS; do
             GOOS="$TARGET_OS" GOARCH="$arch" GOARM=6 GOMIPS=softfloat VERSION="$version" make release
           done
+          if [[ "$TARGET_OS" == linux || "$TARGET_OS" == darwin ]]; then
+            target="$TARGET_OS-arm64"
+            tar -xzf "build/tcping-$target-$version.tar.gz" -C "$RUNNER_TEMP" "$target/tcping"
+            binary="$RUNNER_TEMP/$target/tcping"
+            test -x "$binary"
+            go version -m "$binary" | grep -F "GOOS=$TARGET_OS"
+            go version -m "$binary" | grep -F 'GOARCH=arm64'
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tcping-${{ matrix.os }}

@@ -12,7 +12,9 @@ tcping --check http://localhost:9000/health # 检查服务是否返回 200
 
 ## 安装
 
-在 [Releases](https://github.com/cloverstd/tcping/releases) 下载对应系统和架构的压缩包，解压后将 `tcping` 放到 `PATH` 中的目录。Windows 下的文件名是 `tcping.exe`。本文对应当前分支的源码，旧版可能缺少部分参数或 ARM64 安装包。
+在 [Releases](https://github.com/cloverstd/tcping/releases) 下载对应系统和架构的压缩包，解压后将 `tcping` 放到 `PATH` 中的目录。Windows 下的文件名是 `tcping.exe`。
+
+从 v0.2.0 开始，64 位 ARM Linux 请下载 `tcping-linux-arm64-<版本>.tar.gz`，Apple Silicon Mac 请下载 `tcping-darwin-arm64-<版本>.tar.gz`。可用同一发行版的 `SHA256SUMS` 校验下载文件。
 
 从源码构建需要 [Go 1.27.5](https://go.dev/dl/) 或更高版本。GitHub Actions 按 [go.mod](go.mod) 中的版本执行测试和发布构建。在仓库根目录执行以下命令。
 
@@ -64,9 +66,13 @@ tcping -t -I 5s https://example.com/
 tcping --http-method HEAD --user-agent my-monitor https://example.com/
 tcping -x http://127.0.0.1:3128 https://example.com/
 tcping -x socks5://127.0.0.1:1080 https://example.com/
+tcping example.com 443 -x socks5://127.0.0.1:1080
+tcping --check example.com 443 -x http://127.0.0.1:3128
 ```
 
-未指定 `-x` 时，HTTP 探测遵循 Go 对 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY` 的处理规则。使用代理时，对端地址、DNS 耗时和 IP 版本选择可能对应代理服务器。普通 TCP 探测使用直连，传入 `-x` 会提示错误。
+TCP 探测默认直连。指定 `-x` 后，代理负责解析目标主机名。只有 SOCKS5 或 HTTP(S) CONNECT 成功建立隧道，TCP 检查才算成功。耗时包括代理握手，代理拒绝时不会回退到直连。HTTPS 代理的证书会被验证。
+
+未指定 `-x` 时，HTTP(S) 探测遵循 Go 对 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY` 的处理规则。使用代理时，对端地址、DNS 耗时以及 `-4`、`-6` 和 `-D` 设置描述的是到代理服务器的连接。
 
 ## 读懂输出
 
@@ -114,7 +120,7 @@ fi
 | `--meta` | 显示 TCP 证书信息或 HTTP 各阶段耗时 |
 | `--http-method` | HTTP 请求方法，默认 `GET` |
 | `--user-agent` | HTTP User-Agent，默认 `tcping` |
-| `-x, --proxy` | HTTP(S) 探测使用的代理地址，支持 `http`、`https` 和 `socks5` |
+| `-x, --proxy` | TCP 和 HTTP(S) 探测使用的代理地址，支持 `http`、`https` 和 `socks5` |
 | `-v, --version` / `-h, --help` | 显示构建信息或帮助 |
 
 时间参数必须为正值，可以写成 `250ms`、`1.5s` 等 Go 时长格式。不带单位的整数按毫秒处理。
@@ -132,7 +138,7 @@ make check         # 格式、go vet 和依赖校验
 
 没有 Make 时，可以直接运行 `go test ./...` 和 `go test -tags=integration ./integration`。在本地运行 `GOOS=darwin GOARCH=arm64 make release` 可为 Apple Silicon 构建压缩包，产物位于 `build/`。
 
-[Build 工作流](.github/workflows/build.yaml) 对推送和 PR 在 Linux、macOS、Windows 上执行测试。手动触发时还会生成可下载的压缩包。推送形如 `v1.2.3` 的版本标签后，检查通过才会发布压缩包和 `SHA256SUMS` 校验文件。
+[Build 工作流](.github/workflows/build.yaml) 对推送和 PR 在 Linux、macOS、Windows 上执行测试。PR 和 `master` 推送还会构建并校验 Linux 和 macOS 的 ARM64 压缩包。手动触发时会构建所有平台。推送形如 `v1.2.3` 的版本标签后，检查通过才会发布压缩包和 `SHA256SUMS` 校验文件。
 
 ## 许可证
 
