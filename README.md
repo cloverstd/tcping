@@ -115,9 +115,20 @@ TCP probes connect directly by default. With `-x`, the proxy resolves the target
 
 HTTP(S) and WebSocket probes follow Go's `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` rules unless you supply `-x` or `--direct`. When an environment proxy applies, direct-only features require an explicit `--direct`. With a proxy, the peer address, DNS timing and the `-4`, `-6` and `-D` options refer to the connection to the proxy.
 
-Use `--meta` to see applicable phases. `proxy_connect` measures the TCP connection to the proxy, `proxy_tls` its TLS handshake and `tunnel` the SOCKS5 or CONNECT negotiation. The tunnel time can include name resolution and connection work on the proxy. The client cannot time those separately. `tls` refers to the target handshake.
+TCP probes show proxy phases by default. For HTTP(S) and WebSocket probes, use `--meta`. `proxy_connect` measures the TCP connection to the proxy, `proxy_tls` its TLS handshake and `tunnel` the SOCKS5 or CONNECT negotiation. The tunnel time can include name resolution and connection work on the proxy. The client cannot time those separately. `tls` refers to the target handshake.
 
 ## Read the results
+
+TCP probes show DNS and connection times by default. In this local test, the first lookup took about 76 ms. Both connections took less than 0.2 ms.
+
+```text
+Ping tcp://service.test.:34073(127.0.0.1:34073) connected - time=76.114644ms dns=75.949341ms connect=161.368µs
+Ping tcp://service.test.:34073(127.0.0.1:34073) connected - time=641.556µs dns=544.415µs connect=94.426µs
+```
+
+- `time` is the total probe time. `dns` measures name resolution and is zero for an IP literal. `connect` measures the TCP connection attempt excluding DNS, TLS and tunnel negotiation.
+- The TCP summary shows **Average DNS** and **Average TCP connect** alongside the overall average, even with `-q`. Connection averages include failed attempts such as refusals. If DNS fails before dialing, that probe has no connection sample.
+- With `-x`, look for `proxy_connect` and **Average proxy connect**. A transparent proxy can complete the TCP handshake locally, so a short `connect` can reflect the local listener. Try `tcping --meta https://example.com/` to see TLS and first-byte timings.
 
 A sample from a local HTTP service with `-c 1 --meta` looks like this.
 
@@ -132,7 +143,7 @@ Approximate trip times:
     Minimum = 789.855µs, Maximum = 789.855µs, Average = 789.855µs
 ```
 
-- `time` includes DNS when a lookup occurs. `dns` reports the lookup separately. The summary includes the durations of completed failures and successes.
+- The summary includes the total durations of completed failures and successes.
 - HTTP probes report the first response without following redirects. A complete response counts as connected even for a 404 or 500. `bytes` appears for nonempty response bodies.
 - HTTP `--meta` adds TCP connect, TLS (when used), request write, first-byte wait and response body timings.
 - TCP `--meta` attempts a TLS handshake on the same connection and includes it in `time`. It can display expired or self-signed certificates. Use HTTPS to check certificate trust.
@@ -146,7 +157,7 @@ tcping --format json --dual-stack -c 10 example.com 443
 tcping --format jsonl -t -I 5s https://example.com/ > probes.jsonl
 ```
 
-`--stats` adds success percentage, average DNS time, latency percentiles, jitter, failure streaks, error counts and recovery details. The overall averages include completed failures. P50, P95 and P99 use nearest rank over the latest 4,096 successful probes at most. Check the sample count before interpreting high percentiles. Jitter is the mean absolute duration change between adjacent successful probes across the run, skipping gaps caused by failures. Downtime runs from the first observed failure until the next success or the last observed failure if still down.
+`--stats` adds success percentage, latency percentiles, jitter, failure streaks, error counts and recovery details. The overall averages include completed failures. P50, P95 and P99 use nearest rank over the latest 4,096 successful probes at most. Check the sample count before interpreting high percentiles. Jitter is the mean absolute duration change between adjacent successful probes across the run, skipping gaps caused by failures. Downtime runs from the first observed failure until the next success or the last observed failure if still down.
 
 | Format | Output |
 | --- | --- |
@@ -154,7 +165,7 @@ tcping --format jsonl -t -I 5s https://example.com/ > probes.jsonl
 | `json` | A single summary, or an array of summaries for comparisons. |
 | `jsonl` | One `probe` object per completed attempt and a final `summary` per group. With `-q`, only summary lines are written. |
 
-JSON uses milliseconds for durations. Probe records include `target`, peer `address`, `proxied`, `success`, `duration_ms`, `dns_ms` and available `phases_ms`. HTTP results can include `status` and `bytes`. Errors are categories such as `timeout` or `refused`. Summary fields include `success_rate` (0–100), `avg_dns_ms`, `samples`, `p95_ms` and `jitter_ms`. Missing percentiles and jitter are `null`. Comparison records include a `label`. Reported target URLs omit credentials, query strings and fragments.
+JSON uses milliseconds for durations. TCP probes report `dns_ms` and `phases_ms.connect` (or `phases_ms.proxy_connect` with `-x`). Summaries include `avg_connect_ms` or `avg_proxy_connect_ms` when that phase was measured. Probe records include `target`, peer `address`, `proxied`, `success`, `duration_ms`, `dns_ms` and available `phases_ms`. HTTP results can include `status` and `bytes`. Errors are categories such as `timeout` or `refused`. Summary fields include `success_rate` (0–100), `avg_dns_ms`, `samples`, `p95_ms` and `jitter_ms`. Missing percentiles and jitter are `null`. Comparison records include a `label`. Reported target URLs omit credentials, query strings and fragments.
 
 ### Use in scripts
 
