@@ -72,6 +72,9 @@ func TestCLI(t *testing.T) {
 			t.Fatalf("successful check should be silent: %q", out)
 		}
 		run(t, 1, "--check", server.URL)
+		if out := run(t, 0, "-c", "1", host, port); !strings.Contains(out, " dns=0s connect=") {
+			t.Fatal(out)
+		}
 		out := run(t, 0, "-4", "-c", "2", "-I", "5", "-q", host, port)
 		if !strings.Contains(out, "2 successful, 0 failed.") || strings.Contains(out, "time=") {
 			t.Fatal(out)
@@ -97,6 +100,11 @@ func TestCLI(t *testing.T) {
 		defer proxy.Close()
 		if out := run(t, 0, "--check", "target.invalid", "443", "-x", proxy.URL); out != "" {
 			t.Fatalf("successful proxy check should be silent: %q", out)
+		}
+		out := run(t, 0, "-c", "1", "target.invalid", "443", "-x", proxy.URL)
+		if !strings.Contains(out, " dns=0s proxy_connect=") || strings.Contains(out, " connect=") ||
+			!strings.Contains(out, "Average proxy connect = ") || strings.Contains(out, "Average TCP connect = ") {
+			t.Fatal(out)
 		}
 		// This address is reachable directly. Refusal must not trigger a direct retry.
 		run(t, 1, "--check", proxy.Listener.Addr().String(), "-x", proxy.URL)

@@ -115,9 +115,20 @@ TCP 探测默认直连。指定 `-x` 后，代理负责解析目标主机名。�
 
 未指定 `-x` 或 `--direct` 时，HTTP(S) 和 WebSocket 探测遵循 Go 对 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY` 的处理规则。若环境代理生效，要求直连的功能需要显式传入 `--direct`。使用代理时，对端地址、DNS 耗时以及 `-4`、`-6` 和 `-D` 设置描述的是到代理服务器的连接。
 
-使用 `--meta` 可查看实际发生的阶段耗时。`proxy_connect` 表示连接代理的 TCP 耗时，`proxy_tls` 表示与代理的 TLS 握手耗时，`tunnel` 表示 SOCKS5 或 CONNECT 隧道协商耗时。隧道协商期间可能包含代理内部的 DNS 解析和上游建连，客户端无法分别计时。`tls` 表示与目标服务的握手耗时。
+TCP 探测默认显示代理各阶段耗时。HTTP(S) 和 WebSocket 探测可用 `--meta` 查看。`proxy_connect` 表示连接代理的 TCP 耗时，`proxy_tls` 表示与代理的 TLS 握手耗时，`tunnel` 表示 SOCKS5 或 CONNECT 隧道协商耗时。隧道协商期间可能包含代理内部的 DNS 解析和上游建连，客户端无法分别计时。`tls` 表示与目标服务的握手耗时。
 
 ## 读懂输出
+
+TCP 探测默认分开显示 DNS 解析与 TCP 建连耗时。下面的本地测试中，首次解析耗时约 76 ms，两次建连都不到 0.2 ms。
+
+```text
+Ping tcp://service.test.:34073(127.0.0.1:34073) connected - time=76.114644ms dns=75.949341ms connect=161.368µs
+Ping tcp://service.test.:34073(127.0.0.1:34073) connected - time=641.556µs dns=544.415µs connect=94.426µs
+```
+
+- `time` 为探测总耗时，`dns` 为解析耗时，直接使用 IP 时为零。`connect` 为 TCP 建连尝试的耗时，不含 DNS 解析、TLS 握手和隧道协商。
+- TCP 汇总在总耗时之外列出平均解析耗时 **Average DNS** 和平均建连耗时 **Average TCP connect**，使用 `-q` 时也能看到。建连平均值包含连接被拒绝等失败尝试。如果 DNS 解析失败，未发起建连，该次探测就不计入建连平均值。
+- 使用 `-x` 时，到代理的建连耗时显示为 `proxy_connect`，平均值为 **Average proxy connect**。透明代理可能在本地完成 TCP 握手，此时 `connect` 只反映到本地代理的耗时。可用 `tcping --meta https://example.com/` 进一步查看 TLS 握手和等待首字节的耗时。
 
 以下是对本地 HTTP 服务运行 `-c 1 --meta` 的示例结果。
 
@@ -132,7 +143,7 @@ Approximate trip times:
     Minimum = 789.855µs, Maximum = 789.855µs, Average = 789.855µs
 ```
 
-- `time` 是本次探测总耗时，已包含发生的 DNS 解析。`dns` 单独列出解析耗时。汇总的最小值、最大值和平均值包含已完成的成功和失败探测。
+- 总耗时的最小值、最大值和平均值包含已完成的成功和失败探测。
 - HTTP 探测不跟随重定向。只要完整读到响应，即使状态码是 404 或 500，也会显示 `connected`。非空响应体会显示 `bytes`。
 - HTTP 模式的 `--meta` 会列出建连、TLS 握手（如有）、写请求、等待首字节和读取响应体的耗时。
 - TCP 模式的 `--meta` 会在同一条连接上尝试 TLS 握手，并计入总耗时。它可以查看过期或自签名证书。需要验证证书是否受信任时，请使用 HTTPS 模式。
@@ -146,7 +157,7 @@ tcping --format json --dual-stack -c 10 example.com 443
 tcping --format jsonl -t -I 5s https://example.com/ > probes.jsonl
 ```
 
-`--stats` 增加成功率、DNS 平均耗时、延迟分位数、抖动、连续失败次数、错误分类和恢复记录。总耗时和 DNS 耗时的平均值均包含已完成的失败探测。P50、P95、P99 按最近至多 4,096 次成功探测计算，采用最近秩法，解读高分位数时请留意样本量。抖动取整个运行期间相邻两次成功探测的耗时差绝对值的平均值，不跨越失败探测。中断从首次观察到失败算到恢复成功，尚未恢复时算到最后一次观察到失败。
+`--stats` 增加成功率、延迟分位数、抖动、连续失败次数、错误分类和恢复记录。总耗时和 DNS 耗时的平均值均包含已完成的失败探测。P50、P95、P99 按最近至多 4,096 次成功探测计算，采用最近秩法，解读高分位数时请留意样本量。抖动取整个运行期间相邻两次成功探测的耗时差绝对值的平均值，不跨越失败探测。中断从首次观察到失败算到恢复成功，尚未恢复时算到最后一次观察到失败。
 
 | 格式 | 输出 |
 | --- | --- |
@@ -154,7 +165,7 @@ tcping --format jsonl -t -I 5s https://example.com/ > probes.jsonl
 | `json` | 单个汇总对象，对比模式下为各组汇总组成的数组。 |
 | `jsonl` | 每次探测完成时输出一行 `probe`，结束后每组输出一行 `summary`。加 `-q` 仅输出汇总。 |
 
-JSON 耗时统一用毫秒。探测记录包含 `target`、对端 `address`、是否经过代理 `proxied`、结果 `success`、`duration_ms`、`dns_ms` 和实际采集到的 `phases_ms`。HTTP 结果还可包含 `status` 和 `bytes`。错误按 `timeout`、`refused` 等类别输出。汇总字段包括 `success_rate`（0–100）、`avg_dns_ms`、`samples`、`p95_ms` 和 `jitter_ms`。无法计算的分位数和抖动为 `null`。对比模式的记录带有 `label`。输出的目标 URL 会移除用户凭据、查询参数和片段。
+JSON 耗时统一用毫秒。TCP 探测通过 `dns_ms` 和 `phases_ms.connect` 分别报告解析与建连耗时，使用 `-x` 时建连字段为 `phases_ms.proxy_connect`。汇总仅在测到相应阶段时包含 `avg_connect_ms` 或 `avg_proxy_connect_ms`。探测记录包含 `target`、对端 `address`、是否经过代理 `proxied`、结果 `success`、`duration_ms`、`dns_ms` 和实际采集到的 `phases_ms`。HTTP 结果还可包含 `status` 和 `bytes`。错误按 `timeout`、`refused` 等类别输出。汇总字段包括 `success_rate`（0–100）、`avg_dns_ms`、`samples`、`p95_ms` 和 `jitter_ms`。无法计算的分位数和抖动为 `null`。对比模式的记录带有 `label`。输出的目标 URL 会移除用户凭据、查询参数和片段。
 
 ### 在脚本中判断服务是否可用
 

@@ -34,17 +34,21 @@ func millisPtr(d time.Duration) *float64 {
 }
 
 type summary struct {
-	Type             string         `json:"type"`
-	Label            string         `json:"label,omitempty"`
-	Target           string         `json:"target"`
-	Sent             int            `json:"sent"`
-	Successful       int            `json:"successful"`
-	Failed           int            `json:"failed"`
-	SuccessRate      float64        `json:"success_rate"`
-	Min              float64        `json:"min_ms"`
-	Max              float64        `json:"max_ms"`
-	Average          float64        `json:"avg_ms"`
-	AverageDNS       float64        `json:"avg_dns_ms"`
+	Type        string  `json:"type"`
+	Label       string  `json:"label,omitempty"`
+	Target      string  `json:"target"`
+	Sent        int     `json:"sent"`
+	Successful  int     `json:"successful"`
+	Failed      int     `json:"failed"`
+	SuccessRate float64 `json:"success_rate"`
+	Min         float64 `json:"min_ms"`
+	Max         float64 `json:"max_ms"`
+	Average     float64 `json:"avg_ms"`
+
+	AverageDNS          float64  `json:"avg_dns_ms"`
+	AverageConnect      *float64 `json:"avg_connect_ms,omitempty"`
+	AverageProxyConnect *float64 `json:"avg_proxy_connect_ms,omitempty"`
+
 	Samples          int            `json:"samples"`
 	P50              *float64       `json:"p50_ms"`
 	P95              *float64       `json:"p95_ms"`
@@ -263,8 +267,22 @@ Approximate trip times:
 		target = "[" + r.Label + "] " + target
 	}
 	fmt.Fprintf(&b, tpl, target, r.Sent, r.Successful, r.Failed, p.counts.min, p.counts.max, p.counts.average())
+	if p.Detailed || p.url.Scheme == "tcp" {
+		if p.Detailed {
+			fmt.Fprintf(&b, "Network quality:\n\tSuccess = %.2f%%, ", r.SuccessRate)
+		} else {
+			b.WriteByte('\t')
+		}
+		fmt.Fprintf(&b, "Average DNS = %s", displayMS(&r.AverageDNS))
+		if r.AverageConnect != nil {
+			fmt.Fprintf(&b, ", Average TCP connect = %s", displayMS(r.AverageConnect))
+		}
+		if r.AverageProxyConnect != nil {
+			fmt.Fprintf(&b, ", Average proxy connect = %s", displayMS(r.AverageProxyConnect))
+		}
+		b.WriteByte('\n')
+	}
 	if p.Detailed {
-		fmt.Fprintf(&b, "Network quality:\n\tSuccess = %.2f%%, Average DNS = %s\n", r.SuccessRate, displayMS(&r.AverageDNS))
 		fmt.Fprintf(&b, "\tLast %d successes: P50 = %s, P95 = %s, P99 = %s\n", r.Samples, displayMS(r.P50), displayMS(r.P95), displayMS(r.P99))
 		fmt.Fprintf(&b, "\tJitter = %s, Failure streak = %d (max %d)\n", displayMS(r.Jitter), r.FailureStreak, r.MaxFailureStreak)
 		fmt.Fprintf(&b, "\tLongest downtime = %s, Recoveries = %d", displayMS(&r.LongestDowntime), r.Recoveries)

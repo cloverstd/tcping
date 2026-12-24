@@ -36,6 +36,22 @@ func TestMeasurements(t *testing.T) {
 	}
 }
 
+func TestConnectionAverages(t *testing.T) {
+	var m measurements
+	// A failed lookup must not introduce a zero into the connection average.
+	m.record(&Stats{Error: &net.DNSError{}, DNSDuration: 90 * time.Millisecond, Duration: 90 * time.Millisecond}, time.Time{}, false)
+	if r := m.summary(); r.AverageConnect != nil || r.AverageProxyConnect != nil {
+		t.Fatalf("unexpected connection on DNS failure: %+v", r)
+	}
+	m.record(&Stats{Connected: true, Duration: 15 * time.Millisecond, DNSDuration: 3 * time.Millisecond,
+		Phases: map[string]time.Duration{"connect": 2 * time.Millisecond, "tls": 10 * time.Millisecond}}, time.Time{}, false)
+	m.record(&Stats{Error: syscall.ECONNREFUSED, Phases: map[string]time.Duration{"connect": 0}}, time.Time{}, false)
+	r := m.summary()
+	if r.AverageDNS != 31 || r.Average != 35 || r.AverageConnect == nil || *r.AverageConnect != 1 || r.AverageProxyConnect != nil {
+		t.Fatalf("wrong connection summary: %+v", r)
+	}
+}
+
 func TestRollingWindow(t *testing.T) {
 	var m measurements
 	for i := 1; i <= sampleLimit; i++ {
@@ -80,7 +96,7 @@ func TestJSONLines(t *testing.T) {
 	p := NewPinger(&b, u, nil, 0, 2)
 	p.Format, p.Label, p.Color = "jsonl", "IPv6", true
 	p.logStats(&Stats{Connected: true, Duration: 250 * time.Microsecond, Proxied: true, Address: "::1",
-		Phases: map[string]time.Duration{"tunnel": 100 * time.Microsecond}, CertExpiry: time.Unix(100, 0),
+		Phases: map[string]time.Duration{"proxy_connect": 50 * time.Microsecond, "tunnel": 100 * time.Microsecond}, CertExpiry: time.Unix(100, 0),
 		Meta:  map[string]fmt.Stringer{"status": field("200"), "bytes": field("15"), "protocol": field("HTTP/2.0")},
 		Extra: field("secret")})
 	p.logStats(&Stats{Error: &url.Error{URL: u.String(), Err: fmt.Errorf("secret %w", syscall.ECONNREFUSED)}})
@@ -106,6 +122,7 @@ func TestJSONLines(t *testing.T) {
 	}
 	var r summary
 	if err := json.Unmarshal([]byte(lines[2]), &r); err != nil || r.Type != "summary" || r.Label != "IPv6" ||
+		r.AverageProxyConnect == nil || *r.AverageProxyConnect != 0.05 || r.AverageConnect != nil ||
 		r.Sent != 2 || r.SuccessRate != 50 || r.Errors["refused"] != 1 || *r.P50 != 0.25 || r.Jitter != nil {
 		t.Fatal(err, lines[2])
 	}

@@ -43,14 +43,13 @@ func (p *Ping) Ping(ctx context.Context) *ping.Stats {
 		Proxied: p.option.Proxy != nil,
 		Phases:  make(map[string]time.Duration),
 	}
-	if p.tls {
-		defer func() {
-			stats.Meta = make(map[string]fmt.Stringer, len(stats.Phases))
-			for phase, duration := range stats.Phases {
-				stats.Meta[phase] = duration
-			}
-		}()
-	}
+	// Show the phases we actually measured, even without a TLS handshake.
+	defer func() {
+		stats.Meta = make(map[string]fmt.Stringer, len(stats.Phases))
+		for phase, duration := range stats.Phases {
+			stats.Meta[phase] = duration
+		}
+	}()
 	var dnsStart time.Time
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		DNSStart: func(httptrace.DNSStartInfo) {

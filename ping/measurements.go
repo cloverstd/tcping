@@ -15,9 +15,31 @@ import (
 // this rolling window. Other statistics cover all completed probes.
 const sampleLimit = 4096
 
+// Count only observed attempts. A DNS failure has no connect phase, while
+// a measured zero on a coarse clock is a valid sample.
+type phaseAverage struct {
+	total time.Duration
+	count int
+}
+
+func (a *phaseAverage) record(phases map[string]time.Duration, name string) {
+	if d, ok := phases[name]; ok {
+		a.total += d
+		a.count++
+	}
+}
+
+func (a phaseAverage) millis() *float64 {
+	if a.count == 0 {
+		return nil
+	}
+	return millisPtr(a.total / time.Duration(a.count))
+}
+
 type measurements struct {
 	sent, failed              int
 	min, max, total, totalDNS time.Duration
+	connect, proxyConnect     phaseAverage
 
 	samples        []time.Duration
 	prev, deltaSum time.Duration
@@ -36,6 +58,8 @@ func (m *measurements) record(s *Stats, now time.Time, detailed bool) {
 	m.max = max(m.max, s.Duration)
 	m.total += s.Duration
 	m.totalDNS += s.DNSDuration
+	m.connect.record(s.Phases, "connect")
+	m.proxyConnect.record(s.Phases, "proxy_connect")
 	m.sent++
 	ok := s.Error == nil && s.Connected
 	if !ok {
@@ -96,6 +120,7 @@ func (m *measurements) summary() summary {
 	r := summary{
 		Type: "summary", Sent: m.sent, Successful: m.sent - m.failed, Failed: m.failed,
 		Min: millis(m.min), Max: millis(m.max), Average: millis(m.average()),
+		AverageConnect: m.connect.millis(), AverageProxyConnect: m.proxyConnect.millis(),
 		Samples: len(m.samples), FailureStreak: m.streak, MaxFailureStreak: m.maxStreak,
 		LongestDowntime: millis(m.longestDown), Recoveries: m.recoveries, Errors: m.errors,
 	}

@@ -196,11 +196,37 @@ func TestDualStackSummary(t *testing.T) {
 	}
 }
 
+func TestTCPConnectionTiming(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	defer server.Close()
+	_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
+	out, err := execute("-D", localDNS(t, 20*time.Millisecond), "-4", "-c", "1", "service.test.", port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _, _ := strings.Cut(out, "\n")
+	_, timings, ok := strings.Cut(line, " connected - time=")
+	if !ok || strings.Contains(out, "tls=") {
+		t.Fatal(out)
+	}
+	total, rest, _ := strings.Cut(timings, " dns=")
+	dns, connect, _ := strings.Cut(rest, " connect=")
+	duration, err1 := time.ParseDuration(total)
+	lookup, err2 := time.ParseDuration(dns)
+	dial, err3 := time.ParseDuration(connect)
+	if err1 != nil || err2 != nil || err3 != nil || lookup < 10*time.Millisecond || dial < 0 || lookup+dial > duration {
+		t.Fatalf("invalid TCP phase timings: %s", out)
+	}
+	if !strings.Contains(out, "Average DNS = ") || !strings.Contains(out, "Average TCP connect = ") {
+		t.Fatal(out)
+	}
+}
+
 func TestCompareDNS(t *testing.T) {
 	server := httptest.NewServer(http.NotFoundHandler())
 	defer server.Close()
 	_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
-	a, b := localDNS(t), localDNS(t)
+	a, b := localDNS(t, 0), localDNS(t, 0)
 	out, err := execute("--compare-dns", "-D", a, "-D", b, "-4", "-c", "1", "--format", "jsonl", "service.test.", port)
 	if err != nil {
 		t.Fatal(err)
@@ -208,7 +234,7 @@ func TestCompareDNS(t *testing.T) {
 	checkGroups(t, out, "DNS "+a, "DNS "+b)
 }
 
-func localDNS(t *testing.T) string {
+func localDNS(t *testing.T, delay time.Duration) string {
 	t.Helper()
 	s, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -243,6 +269,7 @@ func localDNS(t *testing.T) string {
 				t.Error(err)
 				return
 			}
+			time.Sleep(delay)
 			s.WriteTo(response, client)
 		}
 	}()
